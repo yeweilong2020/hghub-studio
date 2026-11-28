@@ -1,0 +1,43 @@
+"""自定义源适配器模板。
+
+用法：
+  1. 复制本文件为 custom_source.py；
+  2. 实现下面 4 个方法；
+  3. 在 Web 设置里把「源码模块」改成 sources.custom_source。
+
+不要在这里写耗时初始化逻辑，Source 会在每次请求时实例化。
+"""
+
+
+class SourceError(Exception):
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+class Source:
+    def __init__(self, settings):
+        self.settings = settings
+        self.base = settings["base_url"].rstrip("/")
+
+    def list_items(self, page=1, size=24, category="all", query=None, sort=None):
+        """返回:
+        {
+          "items": [卡片...],
+          "page": 1, "pages": 10, "total": 200,
+        }
+        卡片字段见 README 的「数据契约」。
+        """
+        raise SourceError("请实现 list_items")
+
+    def get_detail(self, media_id):
+        """返回一张卡片，并额外带 episodes:
+        {"episodes": [{"episode": 1, "title": "第 1 集", "duration": 180}]}
+        """
+        raise SourceError("请实现 get_detail")
+
+    def resolve_play(self, media_id, episode):
+        """返回:
+        {"streams": [{"codec": "h264", "url": "https://.../index.m3u8"}], "duration": 180}
+        """
+        raise SourceError("请实现 resolve_play")

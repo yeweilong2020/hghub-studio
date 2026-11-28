@@ -1,0 +1,30 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ---- 本地运行数据：设置、任务库、观看进度、日志、封面缓存、下载结果 ----
+data/
+media/
+preview/
+*.db
+*.db-journal
+*.log
+
+# ---- 本地配置（含源站地址/账号密码，绝不入库）----
+.env
+.env.local
+.env.*.local
+
+# ---- 临时与打包产物 ----
+.tmp-*
+*.tmp
+*.zip
+*.tgz
+*.tar.gz
+.DS_Store
+Thumbs.db
+desktop.ini

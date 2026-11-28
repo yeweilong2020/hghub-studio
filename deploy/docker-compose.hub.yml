@@ -1,0 +1,44 @@
+# hghub-studio · Docker Hub 镜像版 compose
+#
+# 用法：
+#   mkdir -p hghub-studio && cd hghub-studio
+#   vi docker-compose.yml   # 粘贴本文件，把 image 改成你的仓库地址
+#   docker compose up -d
+#
+# 只改两处就够：image 的仓库名、volumes 里的下载根目录。
+
+services:
+  studio:
+    # 已发布到 Docker Hub，可直接拉取；想锁定版本就把 latest 换成 20261127
+    image: yourname/hghub-studio:latest
+    container_name: hghub-studio
+    restart: unless-stopped
+    ports:
+      # 左边是你访问用的端口，8080 常被 qbittorrent 占用，这里用 8321
+      - "8321:8080"
+    volumes:
+      # 设置 / 任务库 / 封面缓存
+      - ./data:/data
+      # 下载根目录：容器内 /media 指向这里，页面里选目录就是选它下面的子目录
+      - /vol1/1000:/media
+      # 内容源已内置在镜像里，开箱即用。
+      # 只有想改源码时才需要下面这行：把 huangguo_source.py 放进 ./sources 再取消注释。
+      # - ./sources:/app/sources
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+      - MEDIA_ROOT=/media
+      # 留空则不需要登录；局域网开放时建议设置
+      - WEB_USER=
+      - WEB_PASS=
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

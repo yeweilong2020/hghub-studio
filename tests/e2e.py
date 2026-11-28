@@ -1,0 +1,277 @@
+"""端到端自检：mock 上游 + 真实 Flask 服务 + 假 ffmpeg，验证目录/播放/下载链路。"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+TMP = Path(tempfile.mkdtemp(prefix="studio-e2e-"))
+os.environ["DATA_DIR"] = str(TMP / "data")
+os.environ["MEDIA_ROOT"] = str(TMP / "media")
+os.environ["ALLOW_PRIVATE_HOSTS"] = "1"
+os.environ["MOCK_PORT"] = "19091"
+
+(TMP / "data").mkdir(parents=True, exist_ok=True)
+(TMP / "media").mkdir(parents=True, exist_ok=True)
+(TMP / "data" / "settings.json").write_text(json.dumps({
+    "base_url": "http://127.0.0.1:19091",
+    "referer": "http://127.0.0.1:19091/",
+    "source_module": "sources.huangguo_source",
+    "authorization_reference": "TEST-LICENSE-123456",
+    "library_subdir": "library",
+    "cover_hosts": ["127.0.0.1"],
+    "workers": 1,
+    "delay_seconds": 0,
+    "codec_prefer": "h264",
+    "categories": [{"id": "all", "label": "全部"}],
+}, ensure_ascii=False), encoding="utf-8")
+
+import requests  # noqa: E402
+from werkzeug.serving import make_server  # noqa: E402
+
+sys.path.insert(0, str(ROOT / "tests"))
+import mock_upstream  # noqa: E402
+import app as studio  # noqa: E402
+import tasks as tasks_module  # noqa: E402
+
+BASE = "http://127.0.0.1:18092"
+RESULTS = []
+
+
+def check(name, condition, detail=""):
+    RESULTS.append((name, bool(condition), detail))
+    print(("PASS " if condition else "FAIL ") + name + ((" | " + detail) if detail else ""))
+
+
+class FakePopen:
+    def __init__(self, command, **kwargs):
+        self.returncode = 0
+        target = Path(command[command.index("-y") + 1])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"\x00" * (2 * 1024 * 1024))
+        self.stdout = iter([
+            "out_time_ms=1000000\n",
+            "speed=2.0x\n",
+            "progress=continue\n",
+        ])
+
+    def wait(self, timeout=None):
+        return 0
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        pass
+
+
+class FakeSubprocess:
+    Popen = FakePopen
+    TimeoutExpired = subprocess.TimeoutExpired
+    PIPE = subprocess.PIPE
+    STDOUT = subprocess.STDOUT
+
+
+tasks_module.subprocess = FakeSubprocess
+
+mock_server = make_server("127.0.0.1", 19091, mock_upstream.app, threaded=True)
+threading.Thread(target=mock_server.serve_forever, daemon=True).start()
+studio_server = make_server("127.0.0.1", 18092, studio.app, threaded=True)
+threading.Thread(target=studio_server.serve_forever, daemon=True).start()
+time.sleep(0.6)
+
+
+def get(path, **kwargs):
+    return requests.get(BASE + path, timeout=30, **kwargs)
+
+
+def post(path, payload=None):
+    return requests.post(BASE + path, json=payload or {}, timeout=30)
+
+
+try:
+    boot = get("/api/bootstrap").json()
+    check("bootstrap 返回源地址", boot["settings"]["base_url"] == "http://127.0.0.1:19091")
+    check("bootstrap 授权状态", boot["settings"]["authorized"] is True)
+
+    catalog = get("/api/catalog?page=1&size=10").json()
+    check("目录返回 10 条", len(catalog["items"]) == 10, str(len(catalog["items"])))
+    check("目录总数 30", catalog["total"] == 30, str(catalog["total"]))
+    first = catalog["items"][0]
+    check("卡片封面走代理", first["cover"]["url"].startswith("/api/cover?u="))
+
+    detail = get("/api/media/12").json()
+    check("详情 5 集", len(detail["episodes"]) == 5, str(len(detail["episodes"])))
+    check("详情标题", detail["title"] == "测试作品 12", detail["title"])
+
+    cover = get(first["cover"]["url"])
+    check("封面可访问", cover.status_code == 200 and cover.content[:3] == b"\xff\xd8\xff", str(cover.status_code))
+    check("封面类型", cover.headers.get("Content-Type") == "image/jpeg", cover.headers.get("Content-Type", ""))
+    check("封面白名单拦截", get("/api/cover?u=http://evil.example/x.jpg").status_code == 404)
+
+    play = get("/api/play/12/1").json()
+    check("播放地址走代理", play["url"].startswith("/api/hls?u="), play["url"][:40])
+
+    # 播放器依赖的 hls.js 必须能取到：曾经因为它没进构建上下文，线上播放全黑
+    hls_js = get("/static/vendor/hls.min.js")
+    check("hls.js 可访问", hls_js.status_code == 200 and len(hls_js.content) > 100000,
+          "%s | %d B" % (hls_js.status_code, len(hls_js.content)))
+
+    playlist = get(play["url"])
+    check("m3u8 可访问", playlist.status_code == 200, str(playlist.status_code))
+    raw_lines = [row.strip() for row in playlist.text.splitlines()]
+    check("m3u8 已重写", "/api/hls?u=" in playlist.text and "seg0.ts" not in raw_lines)
+    line = next((row for row in playlist.text.splitlines() if row.startswith("/api/hls?u=")), "")
+    segment = get(line) if line else None
+    check("分片可代理", segment is not None and segment.status_code == 200 and segment.content[:1] == b"\x47",
+          str(segment.status_code if segment else "no-segment"))
+
+    # 授权门禁已按要求移除：清空备注后仍应保持解锁
+    cleared = post("/api/settings", {"authorization_reference": ""}).json()
+    check("清空备注后仍解锁 authorized=true", cleared["authorized"] is True)
+    allowed = post("/api/download", {"media_id": 12, "episodes": [5]})
+    check("无备注也能下载 | 200", allowed.status_code == 200, str(allowed.status_code))
+
+    post("/api/settings", {"authorization_reference": "TEST-LICENSE-123456"})
+    queued = post("/api/download", {"media_id": 12, "episodes": [1, 2]})
+    body = queued.json()
+    check("下载入队成功", queued.status_code == 200 and body.get("requested") == 2
+          and body.get("count") >= 2, str(body))
+    check("作品目录不带数字编号 | %s" % Path(body["work_dir"]).name,
+          not Path(body["work_dir"]).name[:1].isdigit(), Path(body["work_dir"]).name)
+
+    deadline = time.time() + 30
+    final = []
+    while time.time() < deadline:
+        data = get("/api/tasks?limit=50").json()
+        final = data["items"]
+        active = [row for row in final if row["status"] in ("queued", "running")]
+        if not active:
+            break
+        time.sleep(0.4)
+
+    statuses = {row["kind"] + ":" + str(row["episode"]): row["status"] for row in final}
+    errors = {row["kind"] + ":" + str(row["episode"]): row["error"] for row in final if row["error"]}
+    check("任务全部完成", all(row["status"] == "done" for row in final),
+          str({key: value for key, value in statuses.items() if value != "done"}) + " | " + str(errors))
+    # 第 5 集来自上面"无备注也能下载"的检查，因此是 3 个视频任务
+    check("视频任务数", sum(1 for row in final if row["kind"] == "video") == 3,
+          str([row["episode"] for row in final if row["kind"] == "video"]))
+
+    work = Path(body["work_dir"])
+    check("封面已落盘", (work / "cover.jpg").exists(), str(work))
+    check("元数据已落盘", (work / "metadata.json").exists())
+    check("第 1 集已落盘", (work / "S01E001.mp4").exists() and (work / "S01E001.mp4").stat().st_size > 1024 * 1024)
+    check("第 2 集已落盘", (work / "S01E002.mp4").exists())
+    metadata = json.loads((work / "metadata.json").read_text(encoding="utf-8"))
+    check("元数据含 3 个视频", len(metadata["files"]["videos"]) == 3, str(metadata["files"]))
+    check("元数据含授权号", metadata.get("authorization_reference") == "TEST-LICENSE-123456")
+
+    # --- 已下载 / 已观看 标记 ---
+    status = post("/api/library/status", {"items": [{"id": 12, "title": "测试作品 12", "total": 5}]}).json()
+    entry = (status.get("items") or {}).get("12") or {}
+    check("库状态记录已下载分集", sorted(entry.get("episodes") or []) == [1, 2, 5], str(entry))
+    check("库状态未标全部完成", entry.get("complete") is False, str(entry))
+
+    again = post("/api/download", {"media_id": 12, "episodes": [1, 2, 5]}).json()
+    check("已下载分集不再重复入队", again.get("skipped") == 3 and not again.get("task_ids"), str(again))
+
+    detail_done = get("/api/media/12").json()
+    flags = {ep["episode"]: ep["downloaded"] for ep in detail_done.get("episodes", [])}
+    check("详情标记已下载分集", flags.get(1) is True and flags.get(3) is False, str(flags))
+
+    progress = post("/api/progress", {"media_id": 12, "episode": 3, "position": 40, "duration": 100})
+    check("进度上报成功", progress.status_code == 200 and progress.json().get("ok"))
+    latest = get("/api/progress?ids=12").json().get("items") or {}
+    check("进度可读回", (latest.get("12") or {}).get("episode") == 3, str(latest))
+
+    detail_watch = get("/api/media/12").json()
+    check("详情标记看到第几集", detail_watch["library"]["watched"] == 3, str(detail_watch["library"]))
+
+    # --- 标签筛选 / 下载状态筛选 ---
+    tagged = get("/api/catalog?page=1&size=10&tag=古装").json()
+    check("标签筛选只返回命中标签的作品",
+          tagged.get("filtered") is True and tagged["items"]
+          and all("古装" in (row.get("tags") or []) for row in tagged["items"]),
+          str([row["id"] for row in tagged["items"]][:6]))
+    check("标签筛选带回标签分布", bool(tagged.get("tags")), str((tagged.get("tags") or [])[:3]))
+
+    missing_tag = get("/api/catalog?page=1&size=10&tag=根本没有这个标签").json()
+    check("不存在的标签筛出空结果",
+          missing_tag["items"] == [] and missing_tag.get("total") == 0,
+          str(missing_tag.get("total")))
+
+    partial_only = get("/api/catalog?page=1&size=50&state=partial&scan=10").json()
+    partial_ids = [str(row["id"]) for row in partial_only["items"]]
+    check("筛选「部分下载」包含作品 12", "12" in partial_ids, str(partial_ids[:8]))
+
+    done_only = get("/api/catalog?page=1&size=50&state=downloaded&scan=10").json()
+    check("筛选「已下载」不含未下完的作品 12",
+          "12" not in [str(row["id"]) for row in done_only["items"]], str(len(done_only["items"])))
+
+    undownloaded = get("/api/catalog?page=1&size=50&state=undownloaded&scan=10").json()
+    undl_ids = [str(row["id"]) for row in undownloaded["items"]]
+    check("筛选「未下载」排除作品 12 且带扫描范围",
+          "12" not in undl_ids and undownloaded.get("scanned", 0) >= 10
+          and undownloaded.get("exhausted") is True,
+          "%s | scanned=%s" % (undl_ids[:6], undownloaded.get("scanned")))
+
+    combo = get("/api/catalog?page=1&size=50&tag=都市&state=undownloaded&scan=10").json()
+    check("标签 + 下载状态可组合筛选",
+          all("都市" in (row.get("tags") or []) for row in combo["items"])
+          and "12" not in [str(row["id"]) for row in combo["items"]],
+          str([row["id"] for row in combo["items"]][:6]))
+
+    paged = get("/api/catalog?page=2&size=4&tag=都市&scan=10").json()
+    check("筛选结果也支持分页",
+          len(paged["items"]) <= 4 and paged.get("pages", 0) >= 2,
+          "page=%s pages=%s total=%s" % (paged.get("page"), paged.get("pages"), paged.get("total")))
+
+    logs = get("/api/logs?limit=50").json()
+    texts = " ".join(item["msg"] for item in logs.get("items", []))
+    check("日志有下载记录", "下载完成" in texts, texts[-160:])
+    check("日志有启动记录", "启动" in texts, texts[:80])
+
+    # --- 队列暂停 / 继续 ---
+    paused = post("/api/tasks/pause", {"paused": True})
+    check("暂停队列返回 paused=true", paused.status_code == 200 and paused.json().get("paused") is True,
+          str(paused.status_code))
+    check("列表接口反映暂停状态", get("/api/tasks").json().get("paused") is True)
+
+    # 暂停期间提交第 4 集，应一直停在 queued 不被领取
+    post("/api/download", {"media_id": 12, "episodes": [4]})
+    time.sleep(2.5)
+    rows = get("/api/tasks?limit=50").json()["items"]
+    ep4 = [row for row in rows if row["kind"] == "video" and row["episode"] == 4]
+    check("暂停期间任务不被领取", bool(ep4) and ep4[0]["status"] == "queued", str(ep4)[:150])
+
+    resumed = post("/api/tasks/pause", {"paused": False})
+    check("继续队列返回 paused=false", resumed.json().get("paused") is False)
+    check("列表接口反映继续状态", get("/api/tasks").json().get("paused") is False)
+
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        rows = get("/api/tasks?limit=50").json()["items"]
+        ep4 = [row for row in rows if row["kind"] == "video" and row["episode"] == 4]
+        if ep4 and ep4[0]["status"] == "done":
+            break
+        time.sleep(0.4)
+    check("继续后暂停的任务跑完", bool(ep4) and ep4[0]["status"] == "done", str(ep4)[:150])
+finally:
+    studio_server.shutdown()
+    mock_server.shutdown()
+
+failed = [name for name, ok, _ in RESULTS if not ok]
+print("\n%d checks, %d failed" % (len(RESULTS), len(failed)))
+if failed:
+    print("FAILED: " + ", ".join(failed))
+    sys.exit(1)
+print("ALL CHECKS PASSED | temp=%s" % TMP)

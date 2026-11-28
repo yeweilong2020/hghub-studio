@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2563eb">
+  <title>内容库 · Media Studio</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=version) }}">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">▶</div>
+      <div class="brand-text">
+        <div class="brand-line">
+          <strong>内容库</strong>
+          <em class="ver" title="当前版本 v{{ version }}">v{{ version }}</em>
+        </div>
+        <span>Media Studio</span>
+      </div>
+    </div>
+
+    <div class="searchbox">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+      <input id="searchInput" type="search" placeholder="搜索作品、标签、作者…" autocomplete="off">
+      <button id="searchBtn" class="primary small">搜索</button>
+    </div>
+
+    <div class="top-actions">
+      <span id="authChip" class="chip muted">未授权</span>
+      <button id="openTasks" class="ghost">
+        下载队列
+        <span id="taskBadge" class="badge hidden">0</span>
+      </button>
+      <button id="togglePause" class="ghost" aria-pressed="false"
+              title="暂停后不再领取新任务，正在下载的当前集会下完">暂停下载</button>
+      <button id="openLogs" class="ghost">日志</button>
+      <button id="openSettings" class="ghost">设置</button>
+    </div>
+  </header>
+
+  <div id="authBanner" class="banner hidden">
+    <div>
+      <strong>下载前请确认</strong>
+      <span>请确认你已取得这些内容的授权，或仅将下载结果用于个人学习与备份，不用于二次分发。</span>
+    </div>
+    <button id="confirmTerms" class="primary small">我确认，解锁下载</button>
+  </div>
+
+  <main class="main">
+    <section class="hero">
+      <div>
+        <h1>发现内容</h1>
+        <p id="heroSub">从配置的源读取目录，支持搜索、在线播放与按集下载。</p>
+      </div>
+      <div class="hero-stats">
+        <div><strong id="statTotal">—</strong><span>作品</span></div>
+        <div><strong id="statLoaded">0</strong><span>已加载</span></div>
+        <div><strong id="statSelected">0</strong><span>已选</span></div>
+      </div>
+    </section>
+
+    <div class="toolbar">
+      <div id="categories" class="chips"></div>
+      <div class="toolbar-right">
+        <button id="toggleBlur" class="ghost small" aria-pressed="false"
+                title="列表与详情封面打码，鼠标移到封面上可临时看清">封面虚化</button>
+        <label class="inline-label">每页
+          <select id="sizeSelect">
+            <option value="24">24</option>
+            <option value="36">36</option>
+            <option value="48">48</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <div class="filterbar">
+      <div class="filter-row">
+        <span class="filter-label">标签</span>
+        <div id="tagChips" class="chips filter-chips"></div>
+      </div>
+      <div class="filter-row">
+        <span class="filter-label">下载状态</span>
+        <div id="stateChips" class="chips filter-chips"></div>
+        <button id="clearFilters" class="ghost tiny hidden" title="清空标签与下载状态筛选">清除筛选</button>
+      </div>
+      <p id="filterNote" class="filter-note hidden"></p>
+    </div>
+
+    <div id="grid" class="grid"></div>
+
+    <div id="gridEmpty" class="empty hidden">
+      <div class="empty-icon">⌕</div>
+      <h3>没有找到内容</h3>
+      <p>换个关键词或分类试试。</p>
+    </div>
+
+    <div id="gridError" class="empty hidden">
+      <div class="empty-icon">!</div>
+      <h3>源站读取失败</h3>
+      <p id="gridErrorText"></p>
+      <button id="retryBtn" class="primary small">重试</button>
+    </div>
+
+    <div class="load-more">
+      <button id="loadMore" class="ghost hidden">加载更多</button>
+      <span id="loadHint" class="hint"></span>
+    </div>
+  </main>
+
+  <div id="selectionBar" class="selection-bar hidden">
+    <span>已选 <strong id="selCount">0</strong> 部作品</span>
+    <button id="downloadSelected" class="primary small">下载选中</button>
+    <button id="clearSelection" class="ghost small">取消</button>
+  </div>
+</div>
+
+<div id="overlay" class="overlay hidden"></div>
+
+<aside id="detailDrawer" class="drawer">
+  <div class="drawer-head">
+    <div>
+      <h2 id="detailTitle">作品详情</h2>
+      <p id="detailSub" class="sub"></p>
+    </div>
+    <button class="icon-btn" data-close="detailDrawer">×</button>
+  </div>
+  <div class="drawer-body" id="detailBody">
+    <div class="detail-loading">加载中…</div>
+  </div>
+</aside>
+
+<aside id="tasksDrawer" class="drawer">
+  <div class="drawer-head">
+    <div>
+      <h2>下载队列</h2>
+      <p id="taskSummary" class="sub">暂无任务</p>
+    </div>
+    <button class="icon-btn" data-close="tasksDrawer">×</button>
+  </div>
+  <div class="drawer-body">
+    <div id="taskList" class="task-list"></div>
+    <div class="drawer-foot">
+      <button id="clearTasks" class="ghost small">清除已完成</button>
+      <button id="refreshTasks" class="ghost small">刷新</button>
+    </div>
+  </div>
+</aside>
+
+<aside id="logsDrawer" class="drawer">
+  <div class="drawer-head">
+    <div>
+      <h2>运行日志</h2>
+      <p id="logSummary" class="sub">最近 300 条</p>
+    </div>
+    <button class="icon-btn" data-close="logsDrawer">×</button>
+  </div>
+  <div class="drawer-body log-body">
+    <div id="logList" class="log-list"></div>
+  </div>
+  <div class="drawer-foot log-foot">
+    <label class="inline-label">
+      <input type="checkbox" id="logAuto"> 自动刷新
+    </label>
+    <select id="logLevel" class="log-level">
+      <option value="">全部级别</option>
+      <option value="WARNING">警告以上</option>
+      <option value="ERROR">仅错误</option>
+    </select>
+    <button id="logDownload" class="ghost small">下载日志</button>
+    <button id="logClear" class="ghost small">清空视图</button>
+  </div>
+</aside>
+
+<aside id="settingsDrawer" class="drawer">
+  <div class="drawer-head">
+    <div>
+      <h2>设置</h2>
+      <p class="sub">源地址、下载目录与授权信息</p>
+    </div>
+    <button class="icon-btn" data-close="settingsDrawer">×</button>
+  </div>
+  <div class="drawer-body">
+    <form id="settingsForm" class="form" autocomplete="off">
+      <div class="field">
+        <label for="authorization_reference">授权备注 <em>选填</em></label>
+        <input id="authorization_reference" name="authorization_reference" placeholder="合同号 / 授权单号，留空也可以">
+        <small>仅作为本机记录，保存在 data/settings.json；下载是否解锁看下方状态。</small>
+      </div>
+
+      <div class="field">
+        <label>下载状态</label>
+        <div id="authStatus" class="hint">未解锁</div>
+      </div>
+
+      <div class="field">
+        <label for="base_url">源站地址</label>
+        <input id="base_url" name="base_url" placeholder="https://example.com">
+      </div>
+
+      <div class="field">
+        <label for="source_module">源码模块</label>
+        <input id="source_module" name="source_module" placeholder="sources.huangguo_source">
+        <small>把自定义适配器放到 sources/ 下，这里填模块名即可热切换。</small>
+      </div>
+
+      <div class="field">
+        <label for="library_subdir">下载目录</label>
+        <div class="input-row">
+          <input id="library_subdir" name="library_subdir" placeholder="library">
+          <button type="button" id="browseDirs" class="ghost small">浏览</button>
+        </div>
+        <small id="mediaRootHint">相对媒体根目录，容器内默认 /media</small>
+      </div>
+
+      <div id="dirBrowser" class="dir-browser hidden">
+        <div class="dir-head">
+          <button type="button" id="dirUp" class="ghost tiny">↑ 上一级</button>
+          <span id="dirPath">/</span>
+        </div>
+        <div id="dirList" class="dir-list"></div>
+        <div class="input-row">
+          <input id="newDirName" placeholder="新建子目录">
+          <button type="button" id="createDir" class="ghost small">创建</button>
+        </div>
+      </div>
+
+      <div class="field-grid">
+        <div class="field">
+          <label for="workers">并发</label>
+          <select id="workers" name="workers">
+            <option value="1">1（稳妥）</option>
+            <option value="2">2（较快）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="delay_seconds">请求间隔（秒）</label>
+          <input id="delay_seconds" name="delay_seconds" type="number" min="0" max="30" step="0.5">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="codec_prefer">优先编码</label>
+        <select id="codec_prefer" name="codec_prefer">
+          <option value="h264">H.264（兼容性好）</option>
+          <option value="hevc">HEVC（体积小）</option>
+        </select>
+      </div>
+
+      <div class="form-actions">
+        <button type="submit" class="primary">保存设置</button>
+        <button type="button" id="closeSettings" class="ghost">关闭</button>
+      </div>
+      <p id="settingsHint" class="hint"></p>
+    </form>
+  </div>
+</aside>
+
+<!-- 竖屏短剧播放器：上下切集、右侧操作栏、底部选集面板 -->
+<div id="playerModal" class="vplayer">
+  <div class="vp-frame">
+    <div id="vpStage" class="vp-stage">
+      <video id="player" controls playsinline webkit-playsinline preload="metadata"></video>
+      <div id="playerLoading" class="vp-loading hidden">正在解析播放地址…</div>
+
+      <div class="vp-top">
+        <button id="vpBack" class="vp-circle" title="返回">‹</button>
+        <div class="vp-heading">
+          <h3 id="playerTitle">播放</h3>
+          <p id="playerSub" class="sub"></p>
+        </div>
+      </div>
+
+      <div class="vp-rail">
+        <button id="playerDownload" class="vp-action" title="把当前这一集加入下载队列，播放不中断">
+          <i class="vp-glyph">↓</i><span>下载本集</span>
+        </button>
+        <button id="vpEpisodes" class="vp-action">
+          <i class="vp-glyph">☰</i><span>选集</span>
+        </button>
+        <button id="vpInfo" class="vp-action">
+          <i class="vp-glyph">i</i><span>详情</span>
+        </button>
+      </div>
+
+      <div id="vpToast" class="vp-tip hidden"></div>
+    </div>
+
+    <div class="vp-foot">
+      <button id="prevEp" class="vp-nav-btn">︿<span>上一集</span></button>
+      <div class="vp-foot-mid">
+        <span id="playerStatus" class="vp-status">—</span>
+        <span id="vpHint" class="vp-hint">上下滑动 / ↑↓ 切集</span>
+      </div>
+      <button id="nextEp" class="vp-nav-btn">﹀<span>下一集</span></button>
+    </div>
+
+    <div id="vpSheet" class="vp-sheet">
+      <div class="vp-sheet-head">
+        <b>选集</b>
+        <span id="vpSheetHint" class="hint"></span>
+        <button id="vpSheetClose" class="icon-btn">×</button>
+      </div>
+      <div id="vpSheetGrid" class="vp-eps"></div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script src="{{ url_for('static', filename='vendor/hls.min.js', v=version) }}"></script>
+<script src="{{ url_for('static', filename='app.js', v=version) }}"></script>
+</body>
+</html>

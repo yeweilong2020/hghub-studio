@@ -1,0 +1,417 @@
+"""下载队列：视频、封面、元数据三类任务，SQLite 持久化。"""
+
+import json
+import os
+import sqlite3
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import hls
+import library
+from logs import log
+from settings import DATA_DIR
+
+DB_PATH = DATA_DIR / "tasks.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id TEXT NOT NULL,
+    episode INTEGER NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    work_dir TEXT NOT NULL,
+    target TEXT,
+    payload TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    progress REAL NOT NULL DEFAULT 0,
+    speed TEXT,
+    error TEXT,
+    size INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, kind);
+CREATE INDEX IF NOT EXISTS idx_tasks_media ON tasks(media_id, episode);
+"""
+
+
+def _now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+class ConcurrencyGate:
+    def __init__(self, limit=1):
+        self.limit = limit
+        self.active = 0
+        self.cond = threading.Condition()
+
+    def set_limit(self, value):
+        with self.cond:
+            self.limit = max(1, min(int(value), 2))
+            self.cond.notify_all()
+
+    def __enter__(self):
+        with self.cond:
+            while self.active >= self.limit:
+                self.cond.wait(timeout=1.0)
+            self.active += 1
+        return self
+
+    def __exit__(self, *exc):
+        with self.cond:
+            self.active -= 1
+            self.cond.notify_all()
+
+
+class DownloadManager:
+    def __init__(self, settings_store, source_factory, threads=2):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.store = settings_store
+        self.source_factory = source_factory
+        self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
+        self.conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self.lock:
+            self.conn.executescript(SCHEMA)
+            self.conn.execute(
+                "UPDATE tasks SET status='queued', updated_at=? WHERE status='running'",
+                (_now(),),
+            )
+            self.conn.commit()
+        self.gate = ConcurrencyGate(1)
+        self.cancel_flags = {}
+        self.processes = {}
+        self.paused = False
+        self._last_start = 0.0
+        self._stop = threading.Event()
+        for index in range(threads):
+            thread = threading.Thread(target=self._worker, name="dl-%d" % index, daemon=True)
+            thread.start()
+
+    # ------------------------------------------------------------- enqueue
+    def enqueue(self, detail, episodes, settings, force=False):
+        folder = library.work_dir(settings, detail["id"], detail["title"])
+        folder_str = str(folder)
+        episodes = sorted({int(item) for item in episodes if int(item) > 0})
+        skipped = 0
+        if not force:
+            # 盘上已有完整文件的集直接跳过，避免重复下载
+            present = library.downloaded_episodes(settings, detail["id"], detail["title"])
+            kept = [episode for episode in episodes if episode not in present]
+            skipped = len(episodes) - len(kept)
+            episodes = kept
+        created = []
+        with self.lock:
+            existing = {
+                (row["kind"], row["episode"])
+                for row in self.conn.execute(
+                    "SELECT kind, episode FROM tasks WHERE media_id=? AND status IN ('queued','running')",
+                    (str(detail["id"]),),
+                )
+            }
+            rows = []
+            has_cover = any(True for _ in folder.glob("cover.*"))
+            if (detail.get("cover") and detail["cover"].get("raw")
+                    and ("cover", 0) not in existing and not has_cover):
+                rows.append((
+                    str(detail["id"]), 0, "cover", detail["title"], folder_str,
+                    str(folder), json.dumps({"cover": detail["cover"]["raw"]}, ensure_ascii=False),
+                ))
+            if ("metadata", -1) not in existing and not (folder / "metadata.json").exists():
+                rows.append((
+                    str(detail["id"]), -1, "metadata", detail["title"], folder_str,
+                    str(folder / "metadata.json"),
+                    json.dumps({"detail": detail}, ensure_ascii=False),
+                ))
+            for episode in episodes:
+                if ("video", episode) in existing:
+                    continue
+                target = folder / ("S01E%03d.mp4" % episode)
+                rows.append((
+                    str(detail["id"]), episode, "video",
+                    "%s · 第 %d 集" % (detail["title"], episode),
+                    folder_str, str(target), None,
+                ))
+            for row in rows:
+                cursor = self.conn.execute(
+                    "INSERT INTO tasks (media_id, episode, kind, title, work_dir, target, payload,"
+                    " status, created_at, updated_at) VALUES (?,?,?,?,?,?,?, 'queued', ?, ?)",
+                    row + (_now(), _now()),
+                )
+                created.append(cursor.lastrowid)
+            self.conn.commit()
+            self.cond.notify_all()
+        if created:
+            log.info("入队 %s 个任务：%s（第 %s 集）", len(created), detail["title"],
+                     ",".join(str(item) for item in episodes[:12]) + ("…" if len(episodes) > 12 else ""))
+        if skipped:
+            log.info("跳过已下载分集 %s 个：%s", skipped, detail["title"])
+        return {"task_ids": created, "work_dir": folder_str, "skipped": skipped}
+
+    # --------------------------------------------------------------- query
+    def list_tasks(self, limit=80):
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT id, media_id, episode, kind, title, work_dir, target, status,"
+                " progress, speed, error, size, created_at, updated_at"
+                " FROM tasks ORDER BY id DESC LIMIT ?",
+                (max(1, min(int(limit), 300)),),
+            ).fetchall()
+            summary_rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS count FROM tasks GROUP BY status"
+            ).fetchall()
+            paused = self.paused
+        summary = {row["status"]: row["count"] for row in summary_rows}
+        return {"items": [dict(row) for row in rows], "summary": summary, "paused": paused}
+
+    def cancel(self, task_id):
+        with self.lock:
+            row = self.conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                return False
+            if row["status"] == "queued":
+                self.conn.execute(
+                    "UPDATE tasks SET status='cancelled', updated_at=? WHERE id=?",
+                    (_now(), task_id),
+                )
+                self.conn.commit()
+            elif row["status"] == "running":
+                self.cancel_flags[task_id] = True
+            return True
+
+    def clear_finished(self):
+        with self.lock:
+            self.conn.execute(
+                "DELETE FROM tasks WHERE status IN ('done','cancelled','failed')"
+            )
+            self.conn.commit()
+
+    def set_paused(self, paused):
+        """暂停/继续整条队列：只影响领取新任务，正在下载的那一集让它跑完。"""
+        with self.cond:
+            self.paused = bool(paused)
+            self.cond.notify_all()
+        log.info("下载队列已%s", "暂停" if self.paused else "继续")
+        return self.paused
+
+    # -------------------------------------------------------------- worker
+    def _worker(self):
+        while not self._stop.is_set():
+            task = self._claim()
+            if not task:
+                with self.cond:
+                    self.cond.wait(timeout=1.5)
+                continue
+            settings = self.store.get()
+            self.gate.set_limit(settings.get("workers", 1))
+            with self.gate:
+                try:
+                    self._execute(task, settings)
+                except Exception as exc:  # noqa: BLE001
+                    log.error("任务 #%s 失败「%s」：%s", task["id"], task["title"], str(exc)[:300])
+                    self._finish(task["id"], "failed", error=str(exc)[:500])
+                finally:
+                    self.cancel_flags.pop(task["id"], None)
+                    self.processes.pop(task["id"], None)
+
+    def _claim(self):
+        with self.lock:
+            if self.paused:
+                return None
+            row = self.conn.execute(
+                "SELECT * FROM tasks WHERE status='queued'"
+                " ORDER BY CASE kind WHEN 'metadata' THEN 0 WHEN 'cover' THEN 1 ELSE 2 END, id"
+                " LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            self.conn.execute(
+                "UPDATE tasks SET status='running', updated_at=? WHERE id=?",
+                (_now(), row["id"]),
+            )
+            self.conn.commit()
+            task = dict(row)
+            task["status"] = "running"
+            return task
+
+    def _finish(self, task_id, status, error=None, size=None):
+        with self.lock:
+            self.conn.execute(
+                "UPDATE tasks SET status=?, error=?, size=COALESCE(?, size),"
+                " progress=CASE WHEN ?='done' THEN 100 ELSE progress END, updated_at=?"
+                " WHERE id=?",
+                (status, error, size, status, _now(), task_id),
+            )
+            self.conn.commit()
+        with self.cond:
+            self.cond.notify_all()
+
+    def _update(self, task_id, progress=None, speed=None, size=None):
+        fields = ["updated_at=?"]
+        values = [_now()]
+        if progress is not None:
+            fields.append("progress=?")
+            values.append(max(0.0, min(float(progress), 100.0)))
+        if speed is not None:
+            fields.append("speed=?")
+            values.append(speed)
+        if size is not None:
+            fields.append("size=?")
+            values.append(int(size))
+        values.append(task_id)
+        with self.lock:
+            self.conn.execute(
+                "UPDATE tasks SET %s WHERE id=?" % ", ".join(fields), values
+            )
+            self.conn.commit()
+
+    # ------------------------------------------------------------ execute
+    def _execute(self, task, settings):
+        folder = Path(task["work_dir"])
+        folder.mkdir(parents=True, exist_ok=True)
+        if task["kind"] == "cover":
+            payload = json.loads(task["payload"] or "{}")
+            raw_url = payload.get("cover")
+            if not raw_url:
+                self._finish(task["id"], "done")
+                return
+            data, ext = library.fetch_cover(raw_url, settings)
+            target = folder / ("cover" + ext)
+            target.write_bytes(data)
+            library.refresh_metadata(folder)
+            self._finish(task["id"], "done", size=len(data))
+            return
+
+        if task["kind"] == "metadata":
+            payload = json.loads(task["payload"] or "{}")
+            detail = payload.get("detail") or {}
+            payload_data = library.metadata_payload(detail, settings, task["media_id"])
+            payload_data["files"] = library.scan_work(folder)
+            library.write_json(folder / "metadata.json", payload_data)
+            self._finish(task["id"], "done", size=(folder / "metadata.json").stat().st_size)
+            return
+
+        self._download_video(task, settings, folder)
+
+    def _download_video(self, task, settings, folder):
+        target = Path(task["target"])
+        if target.exists() and target.stat().st_size > 1024 * 1024:
+            library.refresh_metadata(folder)
+            log.info("文件已存在，跳过「%s」", task["title"])
+            self._finish(task["id"], "done", size=target.stat().st_size)
+            return
+
+        source = self.source_factory(settings)
+        info = source.resolve_play(task["media_id"], task["episode"])
+        streams = info.get("streams") or []
+        if not streams:
+            raise RuntimeError("没有可用的播放地址")
+        preferred = settings.get("codec_prefer", "h264")
+        streams.sort(key=lambda item: 0 if item.get("codec") == preferred else 1)
+        url = streams[0]["url"]
+        hls.remember(url)
+
+        duration = 0
+        try:
+            detail = source.get_detail(task["media_id"])
+            for item in detail.get("episodes", []):
+                if int(item["episode"]) == int(task["episode"]):
+                    duration = int(item.get("duration") or 0)
+                    break
+        except Exception:
+            duration = 0
+        if not duration:
+            duration = int(info.get("duration") or 0)
+
+        self._wait_slot(settings)
+        self._ffmpeg(task, settings, url, target, duration, folder)
+
+    def _wait_slot(self, settings):
+        delay = float(settings.get("delay_seconds", 1.5))
+        with self.lock:
+            now = time.monotonic()
+            wait = max(0.0, self._last_start + delay - now)
+            self._last_start = now + wait
+        if wait:
+            time.sleep(wait)
+
+    def _ffmpeg(self, task, settings, url, target, duration, folder):
+        part = target.with_suffix(".mp4.part")
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / (".write_test_%d_%d" % (os.getpid(), int(time.time() * 1000)))
+            probe.write_bytes(b"ok")
+            probe.unlink()
+        except OSError as exc:
+            raise RuntimeError("目标目录不可写：%s（%s）" % (folder, exc))
+        headers = "Referer: %s\r\nUser-Agent: %s\r\n" % (
+            settings.get("referer", ""), library.USER_AGENT,
+        )
+        command = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-progress", "pipe:1", "-nostats",
+            "-headers", headers,
+            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+            "-i", url,
+            "-c", "copy", "-bsf:a", "aac_adtstoasc",
+            # .part 结尾的文件名无法推断容器格式，必须显式指定，否则 muxer 初始化报 EINVAL
+            "-f", "mp4",
+            "-movflags", "+faststart",
+            "-y", str(part),
+        ]
+        try:
+            process = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1,
+            )
+        except FileNotFoundError:
+            raise RuntimeError("容器里没有 ffmpeg，请检查镜像")
+        self.processes[task["id"]] = process
+        errors = []
+        last_update = 0.0
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                line = line.strip()
+                now = time.time()
+                if line.startswith("out_time_ms="):
+                    try:
+                        seconds = int(line.split("=", 1)[1]) / 1_000_000
+                    except ValueError:
+                        seconds = 0
+                    if duration > 0 and now - last_update > 0.8:
+                        self._update(task["id"], progress=min(99.0, seconds / duration * 100))
+                        last_update = now
+                elif line.startswith("speed="):
+                    if now - last_update > 0.8:
+                        self._update(task["id"], speed=line.split("=", 1)[1].strip())
+                        last_update = now
+                elif line and not line.startswith(("frame=", "fps=", "bitrate=", "total_size=",
+                                                    "out_time_us=", "out_time=", "dup_frames=",
+                                                    "drop_frames=", "progress=")):
+                    errors.append(line)
+                    errors = errors[-5:]
+                if self.cancel_flags.get(task["id"]):
+                    process.terminate()
+            code = process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            code = -1
+        if self.cancel_flags.get(task["id"]):
+            part.unlink(missing_ok=True)
+            self._finish(task["id"], "cancelled")
+            return
+        if code != 0:
+            tail = " | ".join(errors[-3:]) or ("ffmpeg 退出码 %s" % code)
+            raise RuntimeError("ffmpeg 失败：%s" % tail)
+        if not part.exists() or part.stat().st_size < 1024:
+            raise RuntimeError("ffmpeg 没有生成有效文件")
+        os.replace(part, target)
+        library.refresh_metadata(folder)
+        size = target.stat().st_size
+        log.info("下载完成「%s」→ %s（%.1f MB）", task["title"], target.name, size / 1048576)
+        self._finish(task["id"], "done", size=size)

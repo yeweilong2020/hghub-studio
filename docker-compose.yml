@@ -1,0 +1,37 @@
+services:
+  studio:
+    build:
+      context: .
+      args:
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+        PIP_INDEX: ${PIP_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
+    image: hghub-studio:latest
+    container_name: hghub-studio
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:8080"
+    volumes:
+      # 数据目录（设置、任务库、封面缓存）
+      - ${DATA_PATH:-./data}:/data
+      # 下载根目录：想下到大容量存储池就改 MEDIA_PATH
+      - ${MEDIA_PATH:-./media}:/media
+      # 自定义源码，改完刷新页面生效
+      - ./sources:/app/sources
+    environment:
+      - TZ=Asia/Shanghai
+      - DATA_DIR=/data
+      - MEDIA_ROOT=/media
+      # 留空则不启用登录；局域网暴露时建议开启
+      - WEB_USER=${WEB_USER:-}
+      - WEB_PASS=${WEB_PASS:-}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

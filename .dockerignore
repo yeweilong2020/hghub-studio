@@ -1,0 +1,9 @@
+.venv/
+preview/
+data/
+media/
+tests/assets/
+__pycache__/
+*.pyc
+*.zip
+.git/
