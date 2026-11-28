@@ -479,12 +479,15 @@ curl -s "$BASE/api/logs?limit=20&level=WARNING" | jq '.items[].message'
 | 磁盘快照 | `data/cache/catalog_snapshot.json` | 15 分钟 / 40 组 | 冷启动、重启容器后先秒回上次结果（`stale: true`），后台线程刷新 |
 | 作品详情 | `_detail_cache` | 300s / 200 条 | 点卡片不再实时打源站；已下载/已看状态每次重算，不会陈旧 |
 | 封面 | `data/cache/covers/` | 永久 + 浏览器 7 天 | 键只取 `host + path`，忽略签名参数，换签名照样命中 |
+| 库索引 | `data/cache/library_index.json` | 逐条 300s | 「已下载」不再 stat 云盘：逐条记录、不扫全库，未命中交后台补 |
 
 配套的几个"别把线程耗光"的处理：
 
 - 封面与分片都用**共享 `requests.Session`**（连接池 32/64），不再每张图重新 TLS 握手；
 - 封面超时 `(3.05, 8)`，抓不到就快速失败（前端出占位块），不再挂 25 秒；
 - `waitress --threads=24`，几十张封面并发时不挤占接口线程；
+- 「已下载」判断走库索引（逐条缓存 + 后台扫描，最多 4 并发），**不做整库扫描**：
+  云盘上全量 `scandir` 会占住 FUSE，把其它请求一起拖死，这一点踩过坑；
 - 筛选扫页并发 4 路，5 页从 5 个往返压到 2 个；某页失败就用已扫到的结果，不整体报错。
 
 **HLS 同源代理与 SSRF 白名单**（`hls.py`）

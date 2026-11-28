@@ -267,6 +267,16 @@
     }
   }
 
+  // 后端补索引是异步的：首屏先出内容，几秒后再静默刷新一次「已下载」标记
+  let markTimer = null;
+  function scheduleMarkRefresh(delay = 3500) {
+    clearTimeout(markTimer);
+    markTimer = setTimeout(() => {
+      const ids = state.items.map((item) => item.id);
+      if (ids.length) refreshMarks(ids);
+    }, delay);
+  }
+
   // -------------------------------------------------------------- catalog
   function renderCategories() {
     const box = $("#categories");
@@ -472,6 +482,7 @@
         : (filtersActive()
           ? `筛选结果 ${state.total} 部${state.scanned ? `（已扫 ${state.scanned} 部）` : ""}`
           : "从配置的源读取目录，支持搜索、在线播放与按集下载。");
+      if (reset) scheduleMarkRefresh();
     } catch (error) {
       $("#grid").classList.remove("is-loading");
       $("#grid").innerHTML = "";

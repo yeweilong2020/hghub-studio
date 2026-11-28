@@ -100,7 +100,7 @@ class DownloadManager:
         skipped = 0
         if not force:
             # 盘上已有完整文件的集直接跳过，避免重复下载
-            present = library.downloaded_episodes(settings, detail["id"], detail["title"])
+            present = library.scan_episodes(settings, detail["id"], detail["title"])
             kept = [episode for episode in episodes if episode not in present]
             skipped = len(episodes) - len(kept)
             episodes = kept
@@ -412,6 +412,8 @@ class DownloadManager:
             raise RuntimeError("ffmpeg 没有生成有效文件")
         os.replace(part, target)
         library.refresh_metadata(folder)
+        # 增量更新库索引：页面立刻能显示「已下载」，不用等全量重建
+        library.note_downloaded_dir(folder.name, task.get("episode"))
         size = target.stat().st_size
         log.info("下载完成「%s」→ %s（%.1f MB）", task["title"], target.name, size / 1048576)
         self._finish(task["id"], "done", size=size)

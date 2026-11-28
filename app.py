@@ -86,13 +86,40 @@ def _load_module(name):
         return module
 
 
+_source_thread = threading.local()
+_source_generation = 0
+
+
+def _source_fingerprint(settings):
+    return (
+        _source_generation,
+        settings.get("source_module", ""),
+        settings.get("base_url", ""),
+        settings.get("referer", ""),
+        settings.get("cover_key", ""),
+    )
+
+
 def source_for(settings):
-    """每次新建实例，避免 requests.Session 跨线程共享。"""
+    """按线程复用 Source 实例。
+
+    源适配器内部持有 requests.Session：每次请求都新建实例意味着重新做 DNS 解析
+    和 TLS 握手，在 NAS 这种 DNS 偏慢的环境里单请求能多出好几秒。按线程复用
+    既避开跨线程共享，又保住连接池。
+    """
+    fingerprint = _source_fingerprint(settings)
+    cached = getattr(_source_thread, "entry", None)
+    if cached and cached[0] == fingerprint:
+        return cached[1]
     module = _load_module(settings["source_module"])
-    return module.Source(settings)
+    instance = module.Source(settings)
+    _source_thread.entry = (fingerprint, instance)
+    return instance
 
 
 def clear_source_cache():
+    global _source_generation
+    _source_generation += 1
     with _source_lock:
         _module_cache.clear()
     with _page_cache_lock:
@@ -136,6 +163,34 @@ def _library_state(settings, media_id, title, full=False):
     if full:
         state["episodes"] = sorted(done)
     return state, done
+
+
+def _enrich_safe(settings, item):
+    try:
+        _enrich(settings, item)
+    except Exception:  # noqa: BLE001
+        item["library"] = {"downloaded": 0, "watched": 0, "total": 0, "complete": False}
+    return item
+
+
+ENRICH_WORKERS = 8
+
+
+def _enrich_many(settings, items):
+    """并发补「已下载/已看」状态。
+
+    媒体根目录是云盘挂载时单个作品的扫描要几百毫秒，24 个串行就是十几秒。
+    并发后首屏大约一个扫描的时间；命中 TTL 缓存时这一步几乎不耗时。
+    """
+    items = list(items or [])
+    if not items:
+        return items
+    if len(items) == 1:
+        _enrich_safe(settings, items[0])
+        return items
+    with ThreadPoolExecutor(max_workers=min(ENRICH_WORKERS, len(items))) as pool:
+        list(pool.map(lambda item: _enrich_safe(settings, item), items))
+    return items
 
 
 def _enrich(settings, item):
@@ -441,11 +496,7 @@ def _filtered_catalog(settings, page, size, category, query, sort, tags, state, 
             batch = data.get("items") or []
             upstream_pages = int(data.get("pages") or upstream_pages or 0)
             upstream_total = int(data.get("total") or upstream_total or 0)
-            for item in batch:
-                try:
-                    _enrich(settings, item)
-                except Exception:  # noqa: BLE001
-                    item["library"] = {"downloaded": 0, "watched": 0, "total": 0, "complete": False}
+            _enrich_many(settings, batch)
             scanned.extend(batch)
             if not batch or position >= upstream_pages:
                 stop = True
@@ -496,6 +547,7 @@ def catalog():
     scan_pages = min(FILTER_SCAN_MAX, max(1, scan_pages))
 
     if not tags and state == "all":
+        t0 = time.time()
         try:
             data, from_snapshot = _catalog_page(
                 settings, page, size, category, query, sort
@@ -503,14 +555,16 @@ def catalog():
         except Exception as exc:  # noqa: BLE001
             log.error("目录读取失败（第 %s 页 / 分类 %s）：%s", page, category, str(exc)[:300])
             return _json_error(str(exc), 502, "UPSTREAM")
+        t1 = time.time()
         data = dict(data)
         data["stale"] = from_snapshot
-        for item in data.get("items", []):
-            try:
-                _enrich(settings, item)
-            except Exception:  # noqa: BLE001
-                item["library"] = {"downloaded": 0, "watched": 0, "total": 0, "complete": False}
-        return jsonify(data)
+        _enrich_many(settings, data.get("items") or [])
+        response = jsonify(data)
+        if request.args.get("debug") == "1":
+            response.headers["X-Timing"] = "fetch=%.3f enrich=%.3f total=%.3f" % (
+                t1 - t0, time.time() - t1, time.time() - t0
+            )
+        return response
 
     try:
         return jsonify(_filtered_catalog(

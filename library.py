@@ -59,11 +59,21 @@ def library_root(settings=None):
     return root
 
 
+def dir_name(media_id, title):
+    """作品目录名。索引、扫描、下载三处必须用同一套规则对得上。"""
+    raw = safe_name(title, 60)
+    try:
+        fallback = "work_%05d" % int(media_id)
+    except (TypeError, ValueError):
+        fallback = "work"
+    return raw.strip(" ._-") or fallback
+
+
 def work_path(settings, media_id, title):
     """作品目录的路径，只算不建目录（查已下载状态时不能顺手产生空目录）。"""
     root = library_root(settings)
     raw = safe_name(title, 60)
-    name = raw.strip(" ._-") or ("work_%05d" % int(media_id))
+    name = dir_name(media_id, title)
     path = _under(root, root / name)
     if path is None:
         raise LibraryError("作品目录越界")
@@ -92,23 +102,17 @@ def work_dir(settings, media_id, title):
 _EPISODE_RE = re.compile(r"^S01E(\d+)\.mp4$")
 _episode_cache = {}
 MIN_VIDEO_BYTES = 1024 * 1024  # 小于 1MB 视为残缺文件，不算已下载
+# 媒体根目录常常是云盘挂载（115 / CloudDrive 之类），一次 stat 或 glob 要走网盘，
+# 每个作品几百毫秒，一页 24 个就是十几秒。所以这里改成纯时间 TTL，
+# 过期后先返回旧值、后台重扫，任何情况下都不让页面等网盘。
+EPISODE_CACHE_TTL = 45
+_episode_lock = threading.Lock()
+_index_refreshing = set()
+# 云盘对并发很敏感，后台补索引最多同时扫 4 个作品
+_scan_sem = threading.BoundedSemaphore(4)
 
 
-def downloaded_episodes(settings, media_id, title):
-    """盘上真实存在的分集集合。按目录 mtime 缓存，目录一变就重扫。"""
-    try:
-        path, _ = work_path(settings, media_id, title)
-    except (LibraryError, ValueError):
-        return set()
-    key = str(path)
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        _episode_cache.pop(key, None)
-        return set()
-    cached = _episode_cache.get(key)
-    if cached and cached[0] == mtime:
-        return cached[1]
+def _scan_episodes(path):
     found = set()
     for item in path.glob("S01E*.mp4"):
         match = _EPISODE_RE.match(item.name)
@@ -119,8 +123,193 @@ def downloaded_episodes(settings, media_id, title):
                 found.add(int(match.group(1)))
         except OSError:
             continue
-    _episode_cache[key] = (mtime, found)
     return found
+
+
+# ---------------------------------------------------------------- 库索引
+# 「已下载」需要 stat/glob 作品目录，而媒体根目录常是云盘挂载（115/CloudDrive）。
+# 一次扫描几百毫秒，一页 24 个就是十几秒。这里按「目录名 → 集号 + 时间」逐条缓存：
+#   · 查过的作品写进 data/cache/library_index.json，下次直接命中，冷启动也有效；
+#   · 不做整库全量扫描 —— 全量 scandir 会长时间占住云盘 FUSE，把同进程的其它
+#     请求一起拖死（这一版专门踩过）；
+#   · 条目超过 INDEX_TTL 才重扫，过期是逐条触发，不会一次性雪崩。
+INDEX_FILE = DATA_DIR / "cache" / "library_index.json"
+INDEX_TTL = 300
+INDEX_FLUSH = 3.0
+
+_index_lock = threading.RLock()
+_index = None
+_index_dirty_at = 0.0
+
+
+def _read_index():
+    """返回 {目录名: (set(集号), 记录时间)}。只在锁内调用。"""
+    global _index
+    if _index is not None:
+        return _index
+    data = {}
+    try:
+        raw = json.loads(INDEX_FILE.read_text("utf-8"))
+        for name, row in (raw.get("items") or {}).items():
+            if not isinstance(row, (list, tuple)) or len(row) != 2:
+                continue
+            episodes, at = row
+            if isinstance(episodes, list):
+                data[str(name)] = (
+                    {int(e) for e in episodes if isinstance(e, (int, float))},
+                    float(at or 0),
+                )
+    except (OSError, ValueError):
+        pass
+    _index = data
+    return _index
+
+
+def _flush_index(force=False):
+    global _index_dirty_at
+    now = time.time()
+    if not force and now - _index_dirty_at < INDEX_FLUSH:
+        return
+    _index_dirty_at = now
+    with _index_lock:
+        payload = {name: [sorted(eps), at] for name, (eps, at) in _read_index().items()}
+    try:
+        INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
+        INDEX_FILE.write_text(
+            json.dumps({"at": time.time(), "items": payload}, ensure_ascii=False), "utf-8"
+        )
+    except OSError:
+        pass
+
+
+def _remember(name, episodes):
+    global _index_dirty_at
+    with _index_lock:
+        _read_index()[name] = (set(episodes), time.time())
+    _index_dirty_at = 0.0
+    _flush_index()
+
+
+def note_downloaded_dir(folder_name, episode):
+    """下载完一集就地更新索引，页面立刻能显示「已下载」。
+
+    键用作品目录名：任务表里的 title 是「剧名 · 第 N 集」这种带集号的串，
+    拿它当键会把索引写成一集一条，永远命中不了列表查询。
+    """
+    name = str(folder_name or "").strip()
+    if not name:
+        return
+    try:
+        number = int(episode)
+    except (TypeError, ValueError):
+        return
+    with _index_lock:
+        row = _read_index().get(name)
+        episodes = set(row[0]) if row else set()
+    episodes.add(number)
+    _remember(name, episodes)
+    invalidate_all()
+
+
+def _refresh_index_later(name, path, key):
+    """过期条目：先给旧值，后台重扫这一条并回写索引。"""
+    with _index_lock:
+        if name in _index_refreshing:
+            return
+        _index_refreshing.add(name)
+
+    started = time.time()
+
+    def work():
+        try:
+            with _scan_sem:
+                found = _scan_episodes(path)
+            # 扫描期间可能有下载完成并写了更新的结果，别用旧数据盖掉
+            with _index_lock:
+                row = _read_index().get(name)
+            if row and row[1] > started:
+                return
+            _remember(name, found)
+            with _episode_lock:
+                _episode_cache[key] = (time.time(), found)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with _index_lock:
+                _index_refreshing.discard(name)
+
+    threading.Thread(target=work, name="index-refresh", daemon=True).start()
+
+
+def invalidate_all():
+    """下载完成后一次性清掉内存里的分集缓存（索引已经更新过）。"""
+    with _episode_lock:
+        _episode_cache.clear()
+
+
+def invalidate_episodes(media_id=None, title=None):
+    """下载完成 / 目录变动后主动失效，不必等 TTL。"""
+    with _episode_lock:
+        if media_id is None and title is None:
+            _episode_cache.clear()
+            return
+        for key in list(_episode_cache):
+            if media_id is not None and key[1] != str(media_id):
+                continue
+            if title is not None and key[2] != str(title):
+                continue
+            _episode_cache.pop(key, None)
+
+
+def scan_episodes(settings, media_id, title):
+    """强制扫盘。下载前的去重判断必须准确，不能吃索引的 5 分钟延迟。"""
+    try:
+        path, _ = work_path(settings, media_id, title)
+    except (LibraryError, ValueError):
+        return set()
+    found = _scan_episodes(path)
+    key = (str(settings.get("library_subdir") or ""), str(media_id), str(title))
+    with _episode_lock:
+        _episode_cache[key] = (time.time(), found)
+    return found
+
+
+def downloaded_episodes(settings, media_id, title):
+    """盘上已下载的分集集合。
+
+    三层：内存 TTL → 持久索引 → 真扫盘。索引逐条记录、不做全库扫描，
+    所以浏览器翻页时最坏只慢当前这一页，且之后永久命中。
+    """
+    name = dir_name(media_id, title)
+    key = (str(settings.get("library_subdir") or ""), str(media_id), str(title))
+    now = time.time()
+
+    with _episode_lock:
+        hit = _episode_cache.get(key)
+    if hit and now - hit[0] < EPISODE_CACHE_TTL:
+        return hit[1]
+
+    with _index_lock:
+        row = _read_index().get(name)
+    if row:
+        with _episode_lock:
+            _episode_cache[key] = (now, row[0])
+        if now - row[1] >= INDEX_TTL:
+            try:
+                path, _ = work_path(settings, media_id, title)
+            except (LibraryError, ValueError):
+                return set(row[0])
+            _refresh_index_later(name, path, key)
+        return set(row[0])
+
+    # 索引里没有这个作品：先不等，交给后台扫（云盘单个作品要几百毫秒，
+    # 一页 24 个串/并行都够呛）。前端会在几秒后静默补一次标记。
+    try:
+        path, _ = work_path(settings, media_id, title)
+    except (LibraryError, ValueError):
+        return set()
+    _refresh_index_later(name, path, key)
+    return set()
 
 
 def list_media_dirs(settings, rel=""):
