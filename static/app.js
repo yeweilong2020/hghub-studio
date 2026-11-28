@@ -406,6 +406,66 @@
       </article>`;
   }
 
+  // ---------------------------------------------------------------- pager
+  // 页码条：只展示首尾 + 当前页附近，太长就折成省略号
+  function pageNumbers(current, total) {
+    if (total <= 1) return [];
+    if (total <= 7) return Array.from({ length: total }, (_, index) => index + 1);
+    const wanted = new Set([1, total, current - 1, current, current + 1]);
+    if (current <= 3) [2, 3, 4].forEach((n) => wanted.add(n));
+    if (current >= total - 2) [total - 1, total - 2, total - 3].forEach((n) => wanted.add(n));
+    const ordered = [...wanted].filter((n) => n >= 1 && n <= total).sort((a, b) => a - b);
+    const out = [];
+    ordered.forEach((n, index) => {
+      if (index && n - ordered[index - 1] > 1) out.push("gap");
+      out.push(n);
+    });
+    return out;
+  }
+
+  function renderPager() {
+    const pager = $("#pager");
+    if (!pager) return;
+    const pages = Number(state.pages) || 0;
+    const page = Math.max(1, Number(state.page) || 1);
+    const canScanMore = filtersActive() && !state.exhausted && page >= pages;
+
+    pager.classList.toggle("hidden", pages <= 1);
+    const nums = $("#pagerNums");
+    if (nums) {
+      nums.innerHTML = pages > 1
+        ? pageNumbers(page, pages).map((entry) => (
+          entry === "gap"
+            ? '<span class="pager-gap">…</span>'
+            : `<button type="button" class="pager-num${entry === page ? " is-active" : ""}"`
+              + ` data-page="${entry}"${entry === page ? ' aria-current="page"' : ""}>${entry}</button>`
+        )).join("")
+        : "";
+    }
+    const prev = $("#prevPage");
+    const next = $("#nextPage");
+    if (prev) prev.disabled = page <= 1;
+    if (next) next.disabled = page >= pages;
+
+    const scan = $("#scanMore");
+    if (scan) {
+      scan.classList.toggle("hidden", !canScanMore);
+      scan.textContent = `再扫 ${FILTER_SCAN_STEP} 页继续找`;
+    }
+
+    const hint = $("#pagerHint");
+    if (!hint) return;
+    if (canScanMore) {
+      hint.textContent = `已扫前 ${state.scanned} 部，源站还有更多`;
+    } else if (pages > 1) {
+      hint.textContent = `第 ${page} / ${pages} 页 · 共 ${fmtNum(state.total)} 部`;
+    } else if (state.items.length) {
+      hint.textContent = filtersActive() ? `筛选命中 ${state.total} 部，已扫全部` : "已经到底了";
+    } else {
+      hint.textContent = "";
+    }
+  }
+
   function renderGrid() {
     $("#grid").innerHTML = state.items.map(cardHtml).join("");
     $("#gridEmpty").classList.add("hidden");
@@ -413,20 +473,25 @@
     if (!state.items.length) $("#gridEmpty").classList.remove("hidden");
     $("#statLoaded").textContent = state.items.length;
     $("#statTotal").textContent = state.total ? fmtNum(state.total) : "—";
-    const more = state.page < state.pages;
-    // 筛选模式：当前扫描范围里筛完了，但源站后面还有没扫的页，给个「再扫几页」
-    const canScanMore = filtersActive() && !state.exhausted && !more;
-    $("#loadMore").classList.toggle("hidden", !more && !canScanMore);
-    $("#loadMore").textContent = more ? "加载更多" : `再扫 ${FILTER_SCAN_STEP} 页继续找`;
-    if (more) {
-      $("#loadHint").textContent = `第 ${state.page} / ${state.pages || "?"} 页`;
-    } else if (canScanMore) {
-      $("#loadHint").textContent = `已扫前 ${state.scanned} 部，源站还有更多`;
-    } else {
-      $("#loadHint").textContent = state.items.length
-        ? (filtersActive() ? `筛选命中 ${state.total} 部，已扫全部` : "已经到底了")
-        : "";
-    }
+    renderPager();
+  }
+
+  function scrollToGrid() {
+    const grid = $("#grid");
+    if (!grid) return;
+    // 用相对位置算，避免被粘性顶栏挡住第一行
+    const top = grid.getBoundingClientRect().top + window.scrollY - 76;
+    window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  }
+
+  function gotoPage(target) {
+    if (state.loading) return;
+    const pages = Number(state.pages) || 0;
+    const wanted = Number(target) || 1;
+    const next = Math.max(1, pages ? Math.min(wanted, pages) : wanted);
+    if (next === state.page && state.items.length) return;
+    state.page = next;
+    loadCatalog(false);
   }
 
   async function loadCatalog(reset = false) {
@@ -444,8 +509,13 @@
       if (keepOld) $("#grid").classList.add("is-loading");
       else renderSkeletons();
       $("#gridError").classList.add("hidden");
+    } else if (state.items.length) {
+      // 翻页同样留旧内容压暗，数据回来一次性替换
+      $("#grid").classList.add("is-loading");
+      $("#gridError").classList.add("hidden");
     }
-    $("#loadMore").classList.add("hidden");
+    const scan = $("#scanMore");
+    if (scan) scan.classList.add("hidden");
     const params = new URLSearchParams({
       page: state.page,
       size: state.size,
@@ -458,7 +528,8 @@
     try {
       const data = await api("/api/catalog?" + params.toString());
       const incoming = data.items || [];
-      state.items = reset ? incoming : state.items.concat(incoming);
+      // 翻页是「替换」，不再是「加载更多」式的追加
+      state.items = incoming;
       state.page = data.page || state.page;
       state.pages = data.pages || 0;
       state.total = Number.isFinite(data.total) ? data.total : state.total;
@@ -483,12 +554,14 @@
           ? `筛选结果 ${state.total} 部${state.scanned ? `（已扫 ${state.scanned} 部）` : ""}`
           : "从配置的源读取目录，支持搜索、在线播放与按集下载。");
       if (reset) scheduleMarkRefresh();
+      else scrollToGrid();
     } catch (error) {
       $("#grid").classList.remove("is-loading");
       $("#grid").innerHTML = "";
       $("#gridErrorText").textContent = error.message || "请检查源地址或网络";
       $("#gridError").classList.remove("hidden");
-      $("#loadMore").classList.add("hidden");
+      const scan = $("#scanMore");
+      if (scan) scan.classList.add("hidden");
     } finally {
       state.loading = false;
       $("#grid").classList.remove("is-loading");
@@ -1322,19 +1395,26 @@
       };
     }
 
-    $("#loadMore").onclick = () => {
-      if (state.loading) return;
-      if (state.page < state.pages) {
-        state.page += 1;
-        loadCatalog(false);
-        return;
-      }
-      // 筛选模式：当前扫描范围筛完了，扩大扫描范围重筛
-      if (filtersActive() && !state.exhausted) {
+    const prevBtn = $("#prevPage");
+    if (prevBtn) prevBtn.onclick = () => gotoPage(state.page - 1);
+    const nextBtn = $("#nextPage");
+    if (nextBtn) nextBtn.onclick = () => gotoPage(state.page + 1);
+    const pagerNums = $("#pagerNums");
+    if (pagerNums) {
+      pagerNums.addEventListener("click", (event) => {
+        const button = event.target.closest("[data-page]");
+        if (button) gotoPage(Number(button.dataset.page));
+      });
+    }
+    // 筛选模式：当前扫描范围筛完了，扩大扫描范围重筛
+    const scanBtn = $("#scanMore");
+    if (scanBtn) {
+      scanBtn.onclick = () => {
+        if (state.loading) return;
         state.scanPages += FILTER_SCAN_STEP;
         loadCatalog(true);
-      }
-    };
+      };
+    }
     $("#retryBtn").onclick = () => loadCatalog(true);
 
     $("#grid").addEventListener("mouseover", (event) => {

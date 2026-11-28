@@ -56,7 +56,7 @@
       </div>
       <div class="hero-stats">
         <div><strong id="statTotal">—</strong><span>作品</span></div>
-        <div><strong id="statLoaded">0</strong><span>已加载</span></div>
+        <div><strong id="statLoaded">0</strong><span>本页</span></div>
         <div><strong id="statSelected">0</strong><span>已选</span></div>
       </div>
     </section>
@@ -104,9 +104,15 @@
       <button id="retryBtn" class="primary small">重试</button>
     </div>
 
+    <nav id="pager" class="pager hidden" aria-label="分页">
+      <button id="prevPage" class="pager-btn" type="button" aria-label="上一页">‹ 上一页</button>
+      <div id="pagerNums" class="pager-nums"></div>
+      <button id="nextPage" class="pager-btn" type="button" aria-label="下一页">下一页 ›</button>
+    </nav>
+
     <div class="load-more">
-      <button id="loadMore" class="ghost hidden">加载更多</button>
-      <span id="loadHint" class="hint"></span>
+      <button id="scanMore" class="ghost hidden" type="button">再扫 5 页继续找</button>
+      <span id="pagerHint" class="hint"></span>
     </div>
   </main>
 
