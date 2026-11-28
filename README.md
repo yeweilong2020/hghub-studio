@@ -552,6 +552,19 @@ python deploy/push_dockerhub.py
 
 token 只经 stdin 传给 `docker login`，不会出现在命令行和进程列表里。
 
+### 推回 GitHub（git 协议不可用时）
+
+如果所在网络拦截了 `github.com:443` 的 git 协议（`CONNECT tunnel failed`），
+而 `api.github.com` 仍可访问，用 Git Data API 绕过：
+
+```bash
+GITHUB_TOKEN=ghp_xxx GH_REPO=yourname/hghub-studio python deploy/push_github.py
+```
+
+它会按 `git ls-files` 逐个上传 blob → 建 tree → 建 commit → 移动分支指针，
+可反复执行（每次以当前 HEAD 的提交信息为准）。注意它只同步文件内容，
+本地 `git log` 与远端 SHA 不共享历史，需要强一致时请在自己机器上 `git push`。
+
 ---
 
 ## 本地开发与测试
