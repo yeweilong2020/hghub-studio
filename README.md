@@ -6,7 +6,7 @@
 
 浏览目录 · 标签/下载状态筛选 · 竖屏短剧播放器 · 边看边下 · 断点续播 · 三件套落盘
 
-[![version](https://img.shields.io/badge/version-2.3.0-2563eb)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-2.3.1-2563eb)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![docker](https://img.shields.io/badge/docker-ready-2496ed?logo=docker&logoColor=white)](Dockerfile)
 [![tests](https://img.shields.io/badge/e2e-50%20passed-16a34a)](tests/e2e.py)
@@ -469,6 +469,24 @@ curl -s "$BASE/api/logs?limit=20&level=WARNING" | jq '.items[].message'
 
 ## 几个关键实现
 
+**三层缓存与并发控制**（`app.py` + `library.py` + `hls.py`）
+
+源站是远端分页接口，高峰期单次列表请求要几秒。为了让"点一下"不等，做了分层：
+
+| 层 | 位置 | TTL / 容量 | 作用 |
+|---|---|---|---|
+| 内存分页 | `_page_cache` | 180s / 240 条 | 来回切分类、换页不重复打源站 |
+| 磁盘快照 | `data/cache/catalog_snapshot.json` | 15 分钟 / 40 组 | 冷启动、重启容器后先秒回上次结果（`stale: true`），后台线程刷新 |
+| 作品详情 | `_detail_cache` | 300s / 200 条 | 点卡片不再实时打源站；已下载/已看状态每次重算，不会陈旧 |
+| 封面 | `data/cache/covers/` | 永久 + 浏览器 7 天 | 键只取 `host + path`，忽略签名参数，换签名照样命中 |
+
+配套的几个"别把线程耗光"的处理：
+
+- 封面与分片都用**共享 `requests.Session`**（连接池 32/64），不再每张图重新 TLS 握手；
+- 封面超时 `(3.05, 8)`，抓不到就快速失败（前端出占位块），不再挂 25 秒；
+- `waitress --threads=24`，几十张封面并发时不挤占接口线程；
+- 筛选扫页并发 4 路，5 页从 5 个往返压到 2 个；某页失败就用已扫到的结果，不整体报错。
+
 **HLS 同源代理与 SSRF 白名单**（`hls.py`）
 播放器不直接连源站 CDN：`/api/play` 返回 `/api/hls?u=<原始 m3u8>`，代理拉回播放列表后**逐行重写**
 其中的分片、嵌套 m3u8、`EXT-X-KEY` 地址，全部再套一层 `/api/hls?u=`。这样 CORS、Referer、
@@ -493,7 +511,7 @@ curl -s "$BASE/api/logs?limit=20&level=WARNING" | jq '.items[].message'
 所以筛选模式的做法是：**先扫源站前 N 页（默认 5 页）→ 逐项补本地库状态 → 内存里过滤 → 再按页切片**。
 返回里带 `scanned`（扫了多少部）、`exhausted`（源站是否已扫完）、`tags`（当前扫描范围的标签分布），
 前端据此显示「已扫 30 部，源站已扫完」；还有没扫的页时，底部按钮变成「再扫 5 页继续找」，
-`scan` 参数一路加到 20 页为止。源站分页有 60 秒 TTL 缓存，来回切标签不会把源站打爆。
+`scan` 参数一路加到 20 页为止。源站分页有 180 秒 TTL 缓存，扫描按 4 路并发，来回切标签不会把源站打爆。
 
 **断点续播**（`progress.py` + `app.js`）
 播放中每 8 秒 `POST /api/progress`，`pause` / `ended` / 切集时补报。打开作品时读回，
@@ -625,6 +643,22 @@ python tests/live_download_check.py http://127.0.0.1:8321     # 或 NAS_HOST=...
 **页面能开，目录报「源站读取失败」**
 源站不可达或被墙。先在容器里直连验证：
 `docker exec -it hghub-studio curl -s "<base_url>/api/videos?page=1&size=1" | head -c 300`。
+
+**点一下要等好几秒、封面一直转圈**
+先确认版本 ≥ 2.3.1（顶栏版本号）。旧版本有四个叠加问题：封面按完整 URL 做缓存键
+（源站签名一变就全量重抓）、每张图新建连接且超时 25 秒、worker 线程只有 8 个、
+详情与目录无缓存。2.3.1 起改成「键忽略签名 + 连接池 + 8 秒快速失败 + 24 线程 +
+目录快照」，首屏命中快照、封面命中磁盘缓存，正常情况应当是秒开。
+
+自检两步：
+```bash
+# 1. 封面是否已在本地缓存（第二次应当 200/304 且几毫秒）
+curl -s -o /dev/null -w "%{http_code} %{time_total}s\n" "<本地地址>/api/cover?u=<封面地址>"
+# 2. 目录快照是否生效（冷启动首次返回 stale:true）
+curl -s "<本地地址>/api/catalog?page=1&size=24&category=all" | jq '.stale'
+```
+如果封面仍然每次都慢，多半是源站本身限速：`docker logs hghub-studio | grep 封面` 能看到
+「封面抓取失败」，此时页面会显示占位块而不是卡住整页。
 
 **播放一直转圈 / 黑屏**
 按顺序看：① 页面「日志」里有没有 403；② `curl -I http://<host>:8321/static/vendor/hls.min.js`

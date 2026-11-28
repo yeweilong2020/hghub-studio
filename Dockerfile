@@ -42,4 +42,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
 
-CMD ["waitress-serve", "--host=0.0.0.0", "--port=8080", "--threads=8", "app:app"]
+CMD ["waitress-serve", "--host=0.0.0.0", "--port=8080", "--threads=24", "app:app"]

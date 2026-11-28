@@ -367,7 +367,7 @@
       .map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("");
     const rank = item.rank ? `<span class="card-rank">#${escapeHtml(item.rank)}</span>` : "";
     const img = cover
-      ? `<img loading="lazy" src="${escapeHtml(cover)}" alt="" onerror="this.style.display='none';this.parentElement.querySelector('.placeholder').style.display='grid'">`
+      ? `<img loading="lazy" decoding="async" src="${escapeHtml(cover)}" alt="" onerror="this.style.display='none';this.parentElement.querySelector('.placeholder').style.display='grid'">`
       : "";
     const lib = item.library || {};
     const fullBadge = lib.complete ? '<span class="card-done">✓ 已下载</span>' : "";
@@ -424,12 +424,15 @@
     state.loading = true;
     if (reset) {
       state.page = 1;
-      state.items = [];
       state.selected.clear();
       state.tagPool = {};
       updateSelectionBar();
       renderTagChips();
-      renderSkeletons();
+      // 有旧内容就留着（半透明），等新数据到了直接替换，避免"清空→转圈→重画"的闪烁
+      const keepOld = state.items.length > 0;
+      state.items = [];
+      if (keepOld) $("#grid").classList.add("is-loading");
+      else renderSkeletons();
       $("#gridError").classList.add("hidden");
     }
     $("#loadMore").classList.add("hidden");
@@ -470,12 +473,14 @@
           ? `筛选结果 ${state.total} 部${state.scanned ? `（已扫 ${state.scanned} 部）` : ""}`
           : "从配置的源读取目录，支持搜索、在线播放与按集下载。");
     } catch (error) {
+      $("#grid").classList.remove("is-loading");
       $("#grid").innerHTML = "";
       $("#gridErrorText").textContent = error.message || "请检查源地址或网络";
       $("#gridError").classList.remove("hidden");
       $("#loadMore").classList.add("hidden");
     } finally {
       state.loading = false;
+      $("#grid").classList.remove("is-loading");
     }
   }
 
@@ -500,6 +505,16 @@
   }
 
   // --------------------------------------------------------------- detail
+  // 悬停即预热详情：点开时后端详情缓存已热，不再干等源站
+  const detailPrefetched = new Set();
+  function prefetchDetail(id) {
+    if (!id || detailPrefetched.has(id)) return;
+    detailPrefetched.add(id);
+    fetch("/api/media/" + encodeURIComponent(id))
+      .then((response) => { if (!response.ok) detailPrefetched.delete(id); })
+      .catch(() => detailPrefetched.delete(id));
+  }
+
   async function openDetail(id) {
     openPanel("detailDrawer");
     $("#detailTitle").textContent = "作品详情";
@@ -1310,6 +1325,11 @@
       }
     };
     $("#retryBtn").onclick = () => loadCatalog(true);
+
+    $("#grid").addEventListener("mouseover", (event) => {
+      const card = event.target.closest(".card");
+      if (card) prefetchDetail(card.dataset.id);
+    });
 
     $("#grid").addEventListener("click", (event) => {
       const card = event.target.closest(".card");

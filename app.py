@@ -1,12 +1,15 @@
 """内容站 + 下载中心：Flask 入口。"""
 
+import copy
 import importlib
 import importlib.util
+import json
 import os
 import re
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse
 
 from flask import Flask, Response, jsonify, render_template, request, stream_with_context
@@ -19,14 +22,18 @@ from logs import log, read_file as read_log_file, entries as log_entries, clear 
 from settings import DATA_DIR, MEDIA_ROOT, is_authorized, store
 from tasks import DownloadManager
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 
 # 筛选模式的扫描参数：源站是远端分页，本地要先扫若干页才能筛。
 FILTER_SCAN_PAGES = 5        # 默认扫描页数
 FILTER_SCAN_MAX = 20         # 单次最多扫描页数
-PAGE_CACHE_TTL = 60          # 源站分页缓存秒数，来回切筛选不重复请求
+SCAN_CONCURRENCY = 4         # 筛选扫页的并发数
+PAGE_CACHE_TTL = 180         # 源站分页缓存秒数，来回切筛选不重复请求
 PAGE_CACHE_MAX = 240         # 缓存条目上限
+DETAIL_CACHE_TTL = 300       # 作品详情缓存：点卡片不再实时打源站
+DETAIL_CACHE_MAX = 200
+COVER_MAX_AGE = 604800       # 封面浏览器缓存 7 天（服务端缓存键已去签名，内容基本不变）
 DOWNLOAD_STATES = ("all", "downloaded", "partial", "undownloaded")
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
@@ -88,6 +95,10 @@ def source_for(settings):
 def clear_source_cache():
     with _source_lock:
         _module_cache.clear()
+    with _page_cache_lock:
+        _page_cache.clear()
+    with _detail_cache_lock:
+        _detail_cache.clear()
 
 
 manager = DownloadManager(store, source_for, threads=2)
@@ -202,6 +213,25 @@ def bootstrap():
 _page_cache = {}
 _page_cache_lock = threading.Lock()
 
+_detail_cache = {}
+_detail_cache_lock = threading.Lock()
+
+
+def _cached_detail(settings, media_id):
+    """作品详情的短时缓存。分集列表基本不变，但每次点卡片都打源站会明显卡手。"""
+    key = (settings.get("base_url", ""), settings.get("source_module", ""), str(media_id))
+    now = time.time()
+    with _detail_cache_lock:
+        hit = _detail_cache.get(key)
+        if hit and now - hit[0] < DETAIL_CACHE_TTL:
+            return hit[1]
+    detail = source_for(settings).get_detail(media_id)
+    with _detail_cache_lock:
+        if len(_detail_cache) > DETAIL_CACHE_MAX:
+            _detail_cache.clear()
+        _detail_cache[key] = (now, detail)
+    return detail
+
 
 def _cached_page(settings, page, size, category, query, sort):
     """源站分页的短时缓存：来回切标签/下载状态时不必重复打源站。"""
@@ -222,6 +252,126 @@ def _cached_page(settings, page, size, category, query, sort):
             _page_cache.clear()
         _page_cache[key] = (now, data)
     return data
+
+
+# ---------------------------------------------------------------- 目录快照
+# 源站在高峰期一次列表请求可能要几秒。干等着转圈是最难受的体验，
+# 所以把「最近一次成功的列表结果」落盘，下次同参数请求先秒回快照，
+# 同时在后台刷新。封面缓存键已去掉签名参数，旧快照里的封面地址照样能命中本地图。
+SNAPSHOT_FILE = DATA_DIR / "cache" / "catalog_snapshot.json"
+SNAPSHOT_TTL = 900        # 快照 15 分钟内可先给用户看
+SNAPSHOT_MAX = 40         # 最多保留多少种查询组合
+SNAPSHOT_FLUSH = 3.0      # 落盘节流
+
+_snapshot = {}
+_snapshot_lock = threading.Lock()
+_snapshot_refreshing = set()
+_snapshot_loaded = False
+_snapshot_dirty_at = 0.0
+
+
+def _snapshot_key(settings, page, size, category, query, sort):
+    return "|".join([
+        str(settings.get("base_url", "")), str(settings.get("source_module", "")),
+        str(page), str(size), str(category), str(query or ""), str(sort or ""),
+    ])
+
+
+def _load_snapshot():
+    global _snapshot_loaded
+    if _snapshot_loaded:
+        return
+    with _snapshot_lock:
+        if _snapshot_loaded:
+            return
+        try:
+            raw = json.loads(SNAPSHOT_FILE.read_text("utf-8"))
+            if isinstance(raw, dict):
+                for key, value in raw.items():
+                    if isinstance(value, (list, tuple)) and len(value) == 2:
+                        _snapshot[key] = (float(value[0]), value[1])
+        except (OSError, ValueError):
+            pass
+        _snapshot_loaded = True
+
+
+def _flush_snapshot(force=False):
+    global _snapshot_dirty_at
+    now = time.time()
+    if not force and now - _snapshot_dirty_at < SNAPSHOT_FLUSH:
+        return
+    _snapshot_dirty_at = now
+    with _snapshot_lock:
+        payload = dict(_snapshot)
+    try:
+        SNAPSHOT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SNAPSHOT_FILE.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+    except OSError:
+        pass
+
+
+def _store_snapshot(key, data):
+    global _snapshot_dirty_at
+    with _snapshot_lock:
+        if len(_snapshot) >= SNAPSHOT_MAX and key not in _snapshot:
+            oldest = min(_snapshot.items(), key=lambda kv: kv[1][0])[0]
+            _snapshot.pop(oldest, None)
+        _snapshot[key] = (time.time(), data)
+    _snapshot_dirty_at = 0.0  # 下一轮允许立刻落盘
+    _flush_snapshot()
+
+
+def _refresh_catalog_later(settings, key, page, size, category, query, sort):
+    """后台刷新快照。同一个查询只允许一个刷新线程，避免用户狂点时打爆源站。"""
+    with _snapshot_lock:
+        if key in _snapshot_refreshing:
+            return
+        _snapshot_refreshing.add(key)
+
+    def work():
+        try:
+            data = source_for(settings).list_items(
+                page=page, size=size, category=category, query=query, sort=sort
+            )
+            _store_snapshot(key, data)
+            with _page_cache_lock:
+                _page_cache[(settings.get("base_url", ""), settings.get("source_module", ""),
+                             page, size, category, query or "", sort or "")] = (time.time(), data)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("后台刷新目录失败 %s：%s", key, str(exc)[:200])
+        finally:
+            with _snapshot_lock:
+                _snapshot_refreshing.discard(key)
+
+    threading.Thread(target=work, name="catalog-refresh", daemon=True).start()
+
+
+def _catalog_page(settings, page, size, category, query, sort):
+    """无筛选时的列表：内存缓存 → 磁盘快照（同时后台刷新）→ 同步请求源站。
+
+    返回值第二项表示是否来自快照（前端可据此决定是否静默更新）。
+    """
+    _load_snapshot()
+    key = _snapshot_key(settings, page, size, category, query, sort)
+    now = time.time()
+
+    hit = _page_cache.get(
+        (settings.get("base_url", ""), settings.get("source_module", ""),
+         page, size, category, query or "", sort or "")
+    )
+    if hit and now - hit[0] < PAGE_CACHE_TTL:
+        return hit[1], False
+
+    with _snapshot_lock:
+        snap = _snapshot.get(key)
+    if snap and now - snap[0] < SNAPSHOT_TTL:
+        _refresh_catalog_later(settings, key, page, size, category, query, sort)
+        # 快照里的 items 会被 _enrich 改写，复制一份免得把库状态写回快照
+        return copy.deepcopy(snap[1]), True
+
+    data = _cached_page(settings, page, size, category, query, sort)
+    _store_snapshot(key, data)
+    return data, False
 
 
 def _match_state(item, state):
@@ -258,22 +408,51 @@ def _tag_histogram(items, limit=24):
     return [{"tag": tag, "count": count} for tag, count in ordered[:limit]]
 
 
+def _fetch_batches(settings, indexes, size, category, query, sort):
+    """并发取若干页源站数据。筛选要扫 5 页，串行请求是「点了没反应」的主因之一。"""
+    def one(index):
+        try:
+            return index, _cached_page(settings, index, size, category, query, sort), None
+        except Exception as exc:  # noqa: BLE001
+            return index, None, exc
+
+    with ThreadPoolExecutor(max_workers=max(1, len(indexes))) as pool:
+        return {index: (data, exc) for index, data, exc in pool.map(one, indexes)}
+
+
 def _filtered_catalog(settings, page, size, category, query, sort, tags, state, scan_pages):
-    """先扫源站 N 页 → 补库状态 → 按标签/下载状态过滤 → 再按页切片。"""
+    """先扫源站 N 页 → 补库状态 → 按标签/下载状态过滤 → 再按页切片。
+
+    扫页按 SCAN_CONCURRENCY 一批并发，源站慢时也能把筛选压到一两秒内；
+    途中某一页失败就停在那里，用已扫到的数据出结果，不整体报错。
+    """
     scanned, upstream_pages, upstream_total = [], 0, 0
-    for index in range(1, scan_pages + 1):
-        data = _cached_page(settings, index, size, category, query, sort)
-        batch = data.get("items") or []
-        upstream_pages = int(data.get("pages") or upstream_pages or 0)
-        upstream_total = int(data.get("total") or upstream_total or 0)
-        for item in batch:
-            try:
-                _enrich(settings, item)
-            except Exception:  # noqa: BLE001
-                item["library"] = {"downloaded": 0, "watched": 0, "total": 0, "complete": False}
-        scanned.extend(batch)
-        if not batch or index >= upstream_pages:
+    index = 1
+    while index <= scan_pages:
+        batch_indexes = list(range(index, min(scan_pages, index + SCAN_CONCURRENCY - 1) + 1))
+        results = _fetch_batches(settings, batch_indexes, size, category, query, sort)
+        stop = False
+        for position in batch_indexes:
+            data, error = results.get(position, (None, None))
+            if error is not None:
+                log.warning("筛选扫描第 %s 页失败，用已扫到的结果：%s", position, str(error)[:200])
+                stop = True
+                break
+            batch = data.get("items") or []
+            upstream_pages = int(data.get("pages") or upstream_pages or 0)
+            upstream_total = int(data.get("total") or upstream_total or 0)
+            for item in batch:
+                try:
+                    _enrich(settings, item)
+                except Exception:  # noqa: BLE001
+                    item["library"] = {"downloaded": 0, "watched": 0, "total": 0, "complete": False}
+            scanned.extend(batch)
+            if not batch or position >= upstream_pages:
+                stop = True
+                break
+        if stop:
             break
+        index = batch_indexes[-1] + 1
 
     by_state = [item for item in scanned if _match_state(item, state)]
     matched = [item for item in by_state if _match_tags(item, tags)]
@@ -318,11 +497,14 @@ def catalog():
 
     if not tags and state == "all":
         try:
-            data = _cached_page(settings, page, size, category, query, sort)
+            data, from_snapshot = _catalog_page(
+                settings, page, size, category, query, sort
+            )
         except Exception as exc:  # noqa: BLE001
             log.error("目录读取失败（第 %s 页 / 分类 %s）：%s", page, category, str(exc)[:300])
             return _json_error(str(exc), 502, "UPSTREAM")
         data = dict(data)
+        data["stale"] = from_snapshot
         for item in data.get("items", []):
             try:
                 _enrich(settings, item)
@@ -346,7 +528,7 @@ def media_detail(media_id):
         return _json_error("无效的作品 ID", 400, "INVALID")
     settings = store.get()
     try:
-        detail = source_for(settings).get_detail(media_id)
+        detail = copy.deepcopy(_cached_detail(settings, media_id))
     except Exception as exc:  # noqa: BLE001
         log.error("详情读取失败 %s：%s", media_id, str(exc)[:300])
         return _json_error(str(exc), 502, "UPSTREAM")
@@ -400,16 +582,24 @@ def cover():
     settings = store.get()
     if not url or not _cover_allowed(url, settings):
         return Response("Not Found", 404)
+    etag = 'W/"%s"' % library.cover_key(url)
+    if request.headers.get("If-None-Match") == etag:
+        return Response(status=304, headers={"ETag": etag, "Cache-Control": "public, max-age=%d" % COVER_MAX_AGE})
     try:
         data, ext = library.cover_cached(url, settings)
-    except Exception:  # noqa: BLE001
-        return Response("Cover Fetch Failed", 502)
+    except Exception as exc:  # noqa: BLE001
+        # 源站慢或挂掉时不占着 worker 线程干等；给浏览器 60s 后再试
+        log.warning("封面抓取失败：%s", str(exc)[:200])
+        # mimetype 不给 text/plain 的话会被 after_request 当成 HTML 页面套上 no-store
+        return Response("Cover Fetch Failed", 502, mimetype="text/plain",
+                        headers={"Cache-Control": "public, max-age=60"})
     mime = {
         ".jpg": "image/jpeg", ".png": "image/png",
         ".webp": "image/webp", ".gif": "image/gif",
     }.get(ext, "application/octet-stream")
     return Response(data, mimetype=mime, headers={
-        "Cache-Control": "public, max-age=86400",
+        "Cache-Control": "public, max-age=%d" % COVER_MAX_AGE,
+        "ETag": etag,
     })
 
 

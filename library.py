@@ -4,10 +4,13 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from aes import aes_cbc_decrypt
 from settings import DATA_DIR, MEDIA_ROOT
@@ -18,6 +21,12 @@ USER_AGENT = (
 )
 COVER_CACHE = DATA_DIR / "cache" / "covers"
 MAX_COVER_BYTES = 20 * 1024 * 1024
+# 封面抓取超时（连接, 读取）。以前是单个 25s：24 张图并发时会把 worker 线程全占住，
+# 页面点哪儿都要排队。改成快速失败，慢图直接让前端出占位块。
+COVER_TIMEOUT = (3.05, 8)
+
+_SESSION = None
+_SESSION_LOCK = threading.Lock()
 
 
 class LibraryError(Exception):
@@ -158,19 +167,71 @@ def decrypt_cover(raw, key, iv):
     return _unpad(aes_cbc_decrypt(raw, key.encode("utf-8"), iv.encode("utf-8")))
 
 
+def _session() -> requests.Session:
+    """全局复用连接池：封面是几十张并发的短请求，每次重新握手会成倍拖慢首屏。"""
+    global _SESSION
+    if _SESSION is None:
+        with _SESSION_LOCK:
+            if _SESSION is None:
+                session = requests.Session()
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64, max_retries=0)
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                _SESSION = session
+    return _SESSION
+
+
+def cover_key(url: str) -> str:
+    """封面缓存键：只取 host + path，丢掉 query。
+
+    源站封面地址常带签名/时间戳（`?auth_key=...&expire=...`），按完整 URL 做键
+    会导致每次刷新都是新键 —— 缓存永远不命中，还要重抓一遍全部封面。
+    """
+    try:
+        parsed = urlparse(str(url))
+        basis = (parsed.netloc + parsed.path) or str(url)
+    except Exception:  # noqa: BLE001
+        basis = str(url)
+    return hashlib.sha1(basis.encode("utf-8")).hexdigest()
+
+
+def _cached_cover(digest: str):
+    for ext in (".jpg", ".png", ".webp", ".gif", ".bin"):
+        cached = COVER_CACHE / (digest + ext)
+        try:
+            if cached.stat().st_size > 0:
+                return cached.read_bytes(), ext
+        except OSError:
+            continue
+    return None
+
+
 def fetch_cover(url, settings):
     """返回 (bytes, ext)。先判断是否明文，否则按 AES-128-CBC 解密。"""
     COVER_CACHE.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
-    for ext in (".jpg", ".png", ".webp", ".gif", ".bin"):
-        cached = COVER_CACHE / (digest + ext)
-        if cached.exists() and cached.stat().st_size > 0:
-            return cached.read_bytes(), ext
+    digest = cover_key(url)
 
-    response = requests.get(
+    hit = _cached_cover(digest)
+    if hit:
+        return hit
+
+    # 兼容旧版本按完整 URL 建键的缓存，命中就顺手迁移到新键，免得再抓一次
+    legacy = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    if legacy != digest:
+        old = _cached_cover(legacy)
+        if old:
+            data, ext = old
+            try:
+                (COVER_CACHE / (digest + ext)).write_bytes(data)
+                (COVER_CACHE / (legacy + ext)).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return old
+
+    response = _session().get(
         url,
         headers={"User-Agent": USER_AGENT, "Referer": settings.get("referer", "")},
-        timeout=25,
+        timeout=COVER_TIMEOUT,
     )
     response.raise_for_status()
     if len(response.content) > MAX_COVER_BYTES:
@@ -195,11 +256,9 @@ def fetch_cover(url, settings):
 
 def cover_cached(url, settings):
     COVER_CACHE.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
-    for ext in (".jpg", ".png", ".webp", ".gif", ".bin"):
-        cached = COVER_CACHE / (digest + ext)
-        if cached.exists() and cached.stat().st_size > 0:
-            return cached.read_bytes(), ext
+    hit = _cached_cover(cover_key(url))
+    if hit:
+        return hit
     return fetch_cover(url, settings)
 
 

@@ -194,7 +194,9 @@ body.blur-covers img.detail-cover:hover {
 }
 
 /* ----------------------------------------------------------------- grid */
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(178px, 1fr)); gap: 18px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(178px, 1fr)); gap: 18px; transition: opacity .18s ease; }
+/* 切换分类/筛选时保留旧卡片做占位，新数据到达后淡入 */
+.grid.is-loading { opacity: .45; pointer-events: none; }
 .card {
   position: relative; background: #fff; border: 1px solid var(--line);
   border-radius: var(--radius); overflow: hidden; transition: .18s;

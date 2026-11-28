@@ -8,6 +8,7 @@ import threading
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -17,6 +18,24 @@ ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE_HOSTS") == "1"
 
 _lock = threading.Lock()
 _dynamic_hosts = set()
+
+# 复用到 CDN 的连接：一个 3 分钟剧集要拉几十个 ts 分片，
+# 每次重新 TLS 握手会让起播和拖动都明显变慢。
+_stream_session = None
+_session_lock = threading.Lock()
+
+
+def _session() -> requests.Session:
+    global _stream_session
+    if _stream_session is None:
+        with _session_lock:
+            if _stream_session is None:
+                session = requests.Session()
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=0)
+                session.mount("http://", adapter)
+                session.mount("https://", adapter)
+                _stream_session = session
+    return _stream_session
 
 
 class HlsError(Exception):
@@ -112,7 +131,7 @@ def open_stream(url, settings, range_header=None):
     headers = {"User-Agent": USER_AGENT, "Referer": settings.get("referer", "")}
     if range_header:
         headers["Range"] = range_header
-    response = requests.get(
+    response = _session().get(
         url, headers=headers, timeout=30, stream=True, allow_redirects=True
     )
     if not allow_url(response.url, settings, add=True):
