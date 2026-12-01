@@ -23,7 +23,7 @@ from logs import log, read_file as read_log_file, entries as log_entries, clear 
 from settings import DATA_DIR, MEDIA_ROOT, is_authorized, store
 from tasks import DownloadManager
 
-APP_VERSION = "2.4.2"
+APP_VERSION = "2.5.0"
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 
 # 筛选模式的扫描参数：源站是远端分页，本地要先扫若干页才能筛。
@@ -769,6 +769,17 @@ def clear_tasks():
         return _json_error("全量下载还在进行，跑完再清理已完成任务", 409, "BUSY")
     manager.clear_finished()
     return jsonify({"ok": True})
+
+
+@app.post("/api/tasks/retry")
+def retry_tasks():
+    """重下失败的资源：可以不传 ids 表示全部失败任务。"""
+    payload = request.get_json(silent=True) or {}
+    ids = payload.get("ids")
+    if ids is not None and not isinstance(ids, list):
+        return _json_error("ids 必须是数组", 400, "BAD_REQUEST")
+    count = manager.retry_failed(ids or None)
+    return jsonify({"ok": True, "count": count})
 
 
 @app.post("/api/tasks/pause")

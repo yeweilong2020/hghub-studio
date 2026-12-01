@@ -6,7 +6,7 @@
 
 浏览目录 · 标签/下载状态筛选 · 竖屏短剧播放器 · 边看边下 · 断点续播 · 三件套落盘
 
-[![version](https://img.shields.io/badge/version-2.4.2-2563eb)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-2.5.0-2563eb)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![docker](https://img.shields.io/badge/docker-ready-2496ed?logo=docker&logoColor=white)](Dockerfile)
 [![tests](https://img.shields.io/badge/e2e-50%20passed-16a34a)](tests/e2e.py)
@@ -153,12 +153,17 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
 - **不重复下载**：入队前扫盘，`S01E***.mp4` 且 ≥ 1 MB 视为已存在并跳过，响应里 `skipped` 给出数量；
   确实要重下可传 `force: true`
 - **三件套**：`S01E001.mp4` + `cover.jpg` + `metadata.json`；封面如果是 AES 加密的也能解
-- 失败自动重试 2 次；`ffmpeg` 走 `-f mp4` 直出，避免 `.mp4.part` 报 `Invalid argument`
+- **失败自动重试**：网络抖动、`ffmpeg` 超时这类可恢复的错，按 15s → 60s → 180s 退避重试，
+  最多 3 次，退避期间任务仍留在队列里（界面显示「排队中 · 第 N 次重试」）；
+  「没有可用的播放地址」「HTTP 404」这类确定性错误不重试，直接判失败，不白烧带宽
+- **手动重下失败资源**：队列抽屉底部「重试失败 (N)」一键把全部失败任务放回队列，
+  单条失败任务右侧也有「重新下载」；重试会重置次数，所以又能自动退避重试一轮
+- `ffmpeg` 走 `-f mp4` 直出，避免 `.mp4.part` 报 `Invalid argument`
 
 ### 运维
 
 - **运行日志**：内存最近 1200 条 + `data/logs/app.log`（2 MB × 3 轮转）+ 容器 stdout，页面抽屉实时看
-- **版本可见**：顶栏标题旁显示 `v2.4.2`，与镜像标签、`/api/bootstrap` 的 `version` 同源
+- **版本可见**：顶栏标题旁显示 `v2.5.0`，与镜像标签、`/api/bootstrap` 的 `version` 同源
 - **前端不缓存**：HTML 发 `no-store`，静态资源带 `?v=<版本号>`，升级后不会"改了看不到"
 - **健康检查**：`/healthz` + Dockerfile `HEALTHCHECK`，compose 里可直接依赖
 - **可选 Basic Auth**：`WEB_USER` / `WEB_PASS` 两个环境变量，局域网暴露时建议开
@@ -443,6 +448,7 @@ class Source:
 | GET | `/api/tasks?limit=` | 队列与进度、`paused` 状态 |
 | POST | `/api/tasks/<id>/cancel` | 取消单条任务 |
 | POST | `/api/tasks/clear` | 清除已完成 / 失败 / 取消 |
+| POST | `/api/tasks/retry` | `{ids?: [...]}`，把失败任务放回队列；不传 `ids` 就是全部失败任务 |
 | POST | `/api/tasks/pause` | `{paused: true\|false}`，暂停 / 继续整条队列 |
 | GET | `/api/batch` | 全量下载状态：`status` / `phase` / `page` / `pages` / `percent` / `speed` / `eta_seconds` / 队列计数 |
 | POST | `/api/batch/start` | 开始全量下载；已在暂停态则继续 |

@@ -19,6 +19,12 @@ DB_PATH = DATA_DIR / "tasks.db"
 # 封面 / 元数据用的小线程数：它们很小、也不占下载槽，单独跑才不会被视频任务饿死，反之亦然
 SIDE_THREADS = 2
 
+# 失败重试：最多试 3 次，退避 15s / 60s / 180s。之后停在 failed，等手动「重试失败」
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF = (15, 60, 180)
+# 这些是明确的确定性错误，重试只是白烧带宽和时间
+NON_RETRYABLE = ("没有可用的播放地址", "文件已存在", "HTTP 404")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -34,12 +40,20 @@ CREATE TABLE IF NOT EXISTS tasks (
     speed TEXT,
     error TEXT,
     size INTEGER NOT NULL DEFAULT 0,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, kind);
 CREATE INDEX IF NOT EXISTS idx_tasks_media ON tasks(media_id, episode);
 """
+
+# 老库升级：2.5.0 之前没有这两列
+MIGRATIONS = (
+    ("attempt", "ALTER TABLE tasks ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0"),
+    ("retry_at", "ALTER TABLE tasks ADD COLUMN retry_at REAL NOT NULL DEFAULT 0"),
+)
 
 
 def _now():
@@ -93,6 +107,11 @@ class DownloadManager:
         self.conn.row_factory = sqlite3.Row
         with self.lock:
             self.conn.executescript(SCHEMA)
+            columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(tasks)")}
+            for name, sql in MIGRATIONS:
+                if name not in columns:
+                    self.conn.execute(sql)
+                    log.info("任务表补列 %s", name)
             self.conn.execute(
                 "UPDATE tasks SET status='queued', updated_at=? WHERE status='running'",
                 (_now(),),
@@ -183,7 +202,7 @@ class DownloadManager:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT id, media_id, episode, kind, title, work_dir, target, status,"
-                " progress, speed, error, size, created_at, updated_at"
+                " progress, speed, error, size, attempt, retry_at, created_at, updated_at"
                 " FROM tasks ORDER BY id DESC LIMIT ?",
                 (max(1, min(int(limit), 300)),),
             ).fetchall()
@@ -215,6 +234,61 @@ class DownloadManager:
                 "DELETE FROM tasks WHERE status IN ('done','cancelled','failed')"
             )
             self.conn.commit()
+
+    def retry_failed(self, ids=None):
+        """把失败的任务放回队列重下。ids 为空就是全部失败任务。"""
+        with self.lock:
+            if ids:
+                marks = ",".join("?" * len(ids))
+                cursor = self.conn.execute(
+                    "UPDATE tasks SET status='queued', attempt=0, retry_at=0, error=NULL,"
+                    " progress=0, speed=NULL, updated_at=?"
+                    " WHERE status='failed' AND id IN (%s)" % marks,
+                    [_now()] + [int(item) for item in ids],
+                )
+            else:
+                cursor = self.conn.execute(
+                    "UPDATE tasks SET status='queued', attempt=0, retry_at=0, error=NULL,"
+                    " progress=0, speed=NULL, updated_at=? WHERE status='failed'",
+                    (_now(),),
+                )
+            count = cursor.rowcount or 0
+            self.conn.commit()
+            self.cond.notify_all()
+        if count:
+            log.info("重新入队 %s 个失败任务", count)
+        return count
+
+    def _fail(self, task, error):
+        """失败先按退避重试，试满了才落到 failed 等人来点「重试失败」。"""
+        message = str(error)[:500]
+        attempt = int(task.get("attempt") or 0) + 1
+        retryable = not any(token in message for token in NON_RETRYABLE)
+        if retryable and attempt < MAX_ATTEMPTS:
+            delay = RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
+            with self.lock:
+                self.conn.execute(
+                    "UPDATE tasks SET status='queued', attempt=?, retry_at=?, error=?,"
+                    " progress=0, speed=NULL, updated_at=? WHERE id=?",
+                    (attempt, time.time() + delay, "第 %d 次失败：%s" % (attempt, message),
+                     _now(), task["id"]),
+                )
+                self.conn.commit()
+            log.warning("任务 #%s 第 %s 次失败，%s 秒后重试「%s」：%s",
+                        task["id"], attempt, delay, task["title"], message[:160])
+            return "retry"
+        with self.lock:
+            self.conn.execute(
+                "UPDATE tasks SET status='failed', attempt=?, retry_at=0, error=?, updated_at=?"
+                " WHERE id=?",
+                (attempt, ("第 %d 次失败：%s" % (attempt, message)) if attempt > 1 else message,
+                 _now(), task["id"]),
+            )
+            self.conn.commit()
+        with self.cond:
+            self.cond.notify_all()
+        log.error("任务 #%s 放弃「%s」：%s", task["id"], task["title"], message[:200])
+        return "failed"
 
     def set_paused(self, paused):
         """暂停/继续整条队列：只影响领取新任务，正在下载的那一集让它跑完。"""
@@ -309,8 +383,7 @@ class DownloadManager:
         try:
             self._execute(task, settings)
         except Exception as exc:  # noqa: BLE001
-            log.error("任务 #%s 失败「%s」：%s", task["id"], task["title"], str(exc)[:300])
-            self._finish(task["id"], "failed", error=str(exc)[:500])
+            self._fail(task, exc)
         finally:
             self.cancel_flags.pop(task["id"], None)
             self.processes.pop(task["id"], None)
@@ -323,10 +396,10 @@ class DownloadManager:
             if self.paused:
                 return None
             row = self.conn.execute(
-                "SELECT * FROM tasks WHERE status='queued' AND kind IN (%s)"
+                "SELECT * FROM tasks WHERE status='queued' AND kind IN (%s) AND retry_at <= ?"
                 " ORDER BY CASE kind WHEN 'metadata' THEN 0 WHEN 'cover' THEN 1 ELSE 2 END, id"
                 " LIMIT 1" % marks,
-                tuple(kinds),
+                tuple(kinds) + (time.time(),),
             ).fetchone()
             if not row:
                 return None

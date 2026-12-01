@@ -42,6 +42,7 @@
     taskTimer: null,
     tasks: [],
     taskStatus: {},
+    failedCount: 0,
     paused: false,
     logs: [],
     logTimer: null,
@@ -973,6 +974,8 @@
       $("#taskSummary").textContent = total
         ? prefix + `进行中 ${(summary.running || 0) + (summary.queued || 0)} · 完成 ${summary.done || 0} · 失败 ${summary.failed || 0}${speed}`
         : prefix + "暂无任务";
+      state.failedCount = summary.failed || 0;
+      syncRetryButton();
       renderTasks();
       updatePlayerDownload();
       if (finished.length) refreshMarks(finished);
@@ -980,6 +983,25 @@
     } catch (_) {
       /* 静默失败，不打断浏览 */
     }
+  }
+
+  function syncRetryButton() {
+    const button = $("#retryFailed");
+    if (!button) return;
+    const count = Number(state.failedCount || 0);
+    button.classList.toggle("hidden", count <= 0);
+    button.textContent = count > 0 ? `重试失败 (${count})` : "重试失败";
+    button.title = "把失败的任务重新放回队列；仍在退避中的任务会自动重试";
+  }
+
+  async function retryFailed(ids) {
+    try {
+      const data = await postJson("/api/tasks/retry", ids && ids.length ? { ids } : {});
+      toast(data && data.count ? `已重新入队 ${data.count} 个任务` : "没有可重试的任务");
+    } catch (error) {
+      toast(error.message || "重试失败");
+    }
+    pollTasks();
   }
 
   function renderTasks() {
@@ -995,6 +1017,7 @@
       const detail = status === "failed" ? (task.error || "失败")
         : status === "running" ? `${progress.toFixed(0)}%${task.speed ? " · " + task.speed : ""}${task.size ? " · " + fmtSize(task.size) : ""}`
         : status === "done" ? fmtSize(task.size)
+        : task.attempt ? `${STATUS_TEXT[status] || status} · 第 ${task.attempt} 次重试`
         : STATUS_TEXT[status] || status;
       const sub = [kind, detail].filter(Boolean).join(" · ");
       return `
@@ -1009,6 +1032,8 @@
           <div class="progress"><i style="width:${Math.max(2, progress)}%"></i></div>
           ${status === "queued" || status === "running"
             ? `<div class="task-actions"><button data-cancel="${task.id}">取消</button></div>` : ""}
+          ${status === "failed"
+            ? `<div class="task-actions"><button data-retry="${task.id}">重新下载</button></div>` : ""}
         </div>`;
     }).join("");
   }
@@ -1619,7 +1644,13 @@
       }
       pollTasks();
     };
+    $("#retryFailed").onclick = () => retryFailed();
     $("#taskList").addEventListener("click", async (event) => {
+      const retry = event.target.closest("[data-retry]");
+      if (retry) {
+        await retryFailed([Number(retry.dataset.retry)]);
+        return;
+      }
       const button = event.target.closest("[data-cancel]");
       if (!button) return;
       await api(`/api/tasks/${button.dataset.cancel}/cancel`, { method: "POST" });

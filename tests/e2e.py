@@ -347,6 +347,58 @@ try:
     avg = studio.manager.video_size_stats()["avg"] or 0
     check("剩余时间按字节估算", avg > 0 and eta == int(100 * avg / (4 * 1048576)),
           "eta=%s avg=%.0f" % (eta, avg))
+
+    # --- 失败重试 ---
+    def add_task(status="failed", attempt=0):
+        with studio.manager.lock:
+            cursor = studio.manager.conn.execute(
+                "INSERT INTO tasks (media_id, episode, kind, title, work_dir, target, payload,"
+                " status, attempt, retry_at, created_at, updated_at)"
+                " VALUES ('retry-test', 1, 'video', '重试测试', '/tmp', '/tmp/x.mp4', NULL,"
+                " ?, ?, 0, '2026-12-01 00:00:00', '2026-12-01 00:00:00')",
+                (status, attempt),
+            )
+            studio.manager.conn.commit()
+            return cursor.lastrowid
+
+    def task_row(task_id):
+        with studio.manager.lock:
+            row = studio.manager.conn.execute(
+                "SELECT status, attempt, retry_at, error FROM tasks WHERE id=?", (task_id,)
+            ).fetchone()
+        return dict(row) if row else {}
+
+    tid = add_task()
+    result = post("/api/tasks/retry", {}).json()
+    row = task_row(tid)
+    # 后台线程可能立刻把它领走（queued → running），两种都算重试成功
+    check("失败任务可重新入队",
+          result.get("count", 0) >= 1 and row.get("status") in ("queued", "running")
+          and row.get("attempt") == 0 and not row.get("error"),
+          "%s %s" % (result, row))
+
+    tid = add_task()
+    outcome = studio.manager._fail({"id": tid, "attempt": 0, "title": "重试测试"}, "连接超时")
+    row = task_row(tid)
+    check("可重试错误按退避排队", outcome == "retry" and row.get("status") == "queued"
+          and row.get("attempt") == 1 and row.get("retry_at", 0) > time.time(),
+          "%s %s" % (outcome, row))
+    claimed = studio.manager._claim(("video",))
+    check("退避中的任务不会被立刻领走", claimed is None or claimed["id"] != tid, str(claimed))
+
+    tid = add_task()
+    outcome = studio.manager._fail({"id": tid, "attempt": 0, "title": "重试测试"}, "没有可用的播放地址")
+    check("确定性错误直接判失败", outcome == "failed" and task_row(tid).get("status") == "failed",
+          str(task_row(tid)))
+
+    tid = add_task(attempt=2)
+    outcome = studio.manager._fail({"id": tid, "attempt": 2, "title": "重试测试"}, "连接超时")
+    check("重试次数用尽后判失败", outcome == "failed" and task_row(tid).get("status") == "failed",
+          str(task_row(tid)))
+
+    with studio.manager.lock:
+        studio.manager.conn.execute("DELETE FROM tasks WHERE media_id='retry-test'")
+        studio.manager.conn.commit()
 finally:
     studio_server.shutdown()
     mock_server.shutdown()
