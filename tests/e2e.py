@@ -341,6 +341,12 @@ try:
     empty = batch_module.BatchDownloader._speed_text(
         {"bytes_per_second": 0, "active": 0, "avg_bytes_per_second": 0})
     check("完全空闲时速度为空", empty == "", repr(empty))
+
+    # 剩余时间按「剩余集数 × 平均体积 ÷ 速度」估，而不是按已用时间拍脑袋
+    eta = studio.batch_job._eta({}, 10, 100, {"bytes_per_second": 4 * 1048576})
+    avg = studio.manager.video_size_stats()["avg"] or 0
+    check("剩余时间按字节估算", avg > 0 and eta == int(100 * avg / (4 * 1048576)),
+          "eta=%s avg=%.0f" % (eta, avg))
 finally:
     studio_server.shutdown()
     mock_server.shutdown()

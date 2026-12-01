@@ -225,6 +225,15 @@ class DownloadManager:
         return self.paused
 
     # -------------------------------------------------------------- stats
+    def video_size_stats(self):
+        """已下载分集的平均体积：给剩余时间按字节算，比按集数拍脑袋准得多。"""
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS count, AVG(size) AS avg FROM tasks"
+                " WHERE kind='video' AND status='done' AND size > 1048576"
+            ).fetchone()
+        return {"count": int(row["count"] or 0), "avg": float(row["avg"] or 0)}
+
     def stats(self, kind="video"):
         """队列计数（按状态）+ 暂停标记，给全量下载算进度用。"""
         with self.lock:

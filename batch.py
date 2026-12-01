@@ -112,7 +112,7 @@ class BatchDownloader:
             "speed_avg_bps": round(float(speed.get("avg_bytes_per_second") or 0), 1),
             "active": speed["active"],
             "queue_paused": queue["paused"],
-            "eta_seconds": self._eta(state, done + failed, remaining),
+            "eta_seconds": self._eta(state, done + failed, remaining, speed),
         })
         return payload
 
@@ -137,10 +137,20 @@ class BatchDownloader:
         avg = float(speed.get("avg_bytes_per_second") or 0)
         return ("≈" + cls._human(avg)) if avg > 0 else ""
 
-    @staticmethod
-    def _eta(state, finished, remaining):
+    def _eta(self, state, finished, remaining, speed=None):
         if not remaining:
             return 0
+        # 优先按字节算：剩下多少集 × 已下图平均体积 ÷ 实际速度。
+        # 早期按「已用时间 / 已完成集数」推，一旦中间停过或者几集体积差很多，就会偏出去好几倍。
+        if speed:
+            # 优先用近一分钟平均：实时速度一秒一个样，直接拿它算剩余时间会 1.8 天↔6 天来回跳
+            live = float(speed.get("bytes_per_second") or 0)
+            avg_bps = float(speed.get("avg_bytes_per_second") or 0)
+            bps = avg_bps if avg_bps > 0 else live
+            sizes = self.manager.video_size_stats()
+            avg = float(sizes.get("avg") or 0)
+            if bps > 0 and avg > 0:
+                return int(remaining * avg / bps)
         started = state.get("started_at")
         if not started or finished <= 0:
             return None

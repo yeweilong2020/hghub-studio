@@ -1027,6 +1027,11 @@
     if (!Number.isFinite(value) || value <= 0) return "—";
     if (value < 60) return `${Math.round(value)} 秒`;
     if (value < 3600) return `${Math.round(value / 60)} 分钟`;
+    if (value >= 86400) {
+      const days = Math.floor(value / 86400);
+      const hours = Math.round((value % 86400) / 3600);
+      return hours ? `${days} 天 ${hours} 小时` : `${days} 天`;
+    }
     const hours = Math.floor(value / 3600);
     const minutes = Math.round((value % 3600) / 60);
     return minutes ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;

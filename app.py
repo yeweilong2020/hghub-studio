@@ -23,7 +23,7 @@ from logs import log, read_file as read_log_file, entries as log_entries, clear 
 from settings import DATA_DIR, MEDIA_ROOT, is_authorized, store
 from tasks import DownloadManager
 
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.4.2"
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 
 # 筛选模式的扫描参数：源站是远端分页，本地要先扫若干页才能筛。

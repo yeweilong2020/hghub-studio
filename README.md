@@ -6,7 +6,7 @@
 
 浏览目录 · 标签/下载状态筛选 · 竖屏短剧播放器 · 边看边下 · 断点续播 · 三件套落盘
 
-[![version](https://img.shields.io/badge/version-2.4.1-2563eb)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-2.4.2-2563eb)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![docker](https://img.shields.io/badge/docker-ready-2496ed?logo=docker&logoColor=white)](Dockerfile)
 [![tests](https://img.shields.io/badge/e2e-50%20passed-16a34a)](tests/e2e.py)
@@ -158,7 +158,7 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
 ### 运维
 
 - **运行日志**：内存最近 1200 条 + `data/logs/app.log`（2 MB × 3 轮转）+ 容器 stdout，页面抽屉实时看
-- **版本可见**：顶栏标题旁显示 `v2.4.1`，与镜像标签、`/api/bootstrap` 的 `version` 同源
+- **版本可见**：顶栏标题旁显示 `v2.4.2`，与镜像标签、`/api/bootstrap` 的 `version` 同源
 - **前端不缓存**：HTML 发 `no-store`，静态资源带 `?v=<版本号>`，升级后不会"改了看不到"
 - **健康检查**：`/healthz` + Dockerfile `HEALTHCHECK`，compose 里可直接依赖
 - **可选 Basic Auth**：`WEB_USER` / `WEB_PASS` 两个环境变量，局域网暴露时建议开
