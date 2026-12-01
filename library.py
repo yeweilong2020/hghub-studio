@@ -453,7 +453,9 @@ def cover_cached(url, settings):
 
 def write_json(path, data):
     path = Path(path)
-    temp = path.with_suffix(path.suffix + ".tmp")
+    # 临时名带上线程号：封面/元数据和视频收尾可能同时写 metadata.json，
+    # 共用一个 .tmp 会互相踩，最后写进一个被截断的中间状态
+    temp = path.with_suffix(path.suffix + ".%d.tmp" % threading.get_ident())
     with open(temp, "w", encoding="utf-8") as handle:
         json.dump(data, handle, ensure_ascii=False, indent=2)
     os.replace(temp, path)

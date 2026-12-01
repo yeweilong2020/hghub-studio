@@ -107,8 +107,9 @@ class BatchDownloader:
             "remaining": remaining,
             "total": total,
             "percent": round(min(100.0, percent), 1),
-            "speed": "" if speed["bytes_per_second"] <= 0 else self._speed_text(speed),
-            "speed_bps": round(speed["bytes_per_second"], 1),
+            "speed": self._speed_text(speed),
+            "speed_bps": round(float(speed.get("bytes_per_second") or 0), 1),
+            "speed_avg_bps": round(float(speed.get("avg_bytes_per_second") or 0), 1),
             "active": speed["active"],
             "queue_paused": queue["paused"],
             "eta_seconds": self._eta(state, done + failed, remaining),
@@ -116,17 +117,25 @@ class BatchDownloader:
         return payload
 
     @staticmethod
-    def _speed_text(speed):
-        bps = speed["bytes_per_second"]
+    def _human(bps):
+        bps = max(0.0, float(bps or 0))
         if bps >= 1048576:
-            text = "%.1f MB/s" % (bps / 1048576)
-        elif bps >= 1024:
-            text = "%.0f KB/s" % (bps / 1024)
-        else:
-            text = "%.0f B/s" % bps
-        if speed["active"] > 1:
-            text += "（%d 路）" % speed["active"]
-        return text
+            return "%.1f MB/s" % (bps / 1048576)
+        if bps >= 1024:
+            return "%.0f KB/s" % (bps / 1024)
+        return "%.0f B/s" % bps
+
+    @classmethod
+    def _speed_text(cls, speed):
+        live = float(speed.get("bytes_per_second") or 0)
+        if live > 0:
+            text = cls._human(live)
+            if speed.get("active", 0) > 1:
+                text += "（%d 路）" % speed["active"]
+            return text
+        # 实时采样断了（正好在下一集还没起来的空档）：退回近一分钟平均，别让界面跳成「—」
+        avg = float(speed.get("avg_bytes_per_second") or 0)
+        return ("≈" + cls._human(avg)) if avg > 0 else ""
 
     @staticmethod
     def _eta(state, finished, remaining):

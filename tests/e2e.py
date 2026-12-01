@@ -38,6 +38,7 @@ import requests  # noqa: E402
 from werkzeug.serving import make_server  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "tests"))
+import batch as batch_module  # noqa: E402
 import mock_upstream  # noqa: E402
 import app as studio  # noqa: E402
 import tasks as tasks_module  # noqa: E402
@@ -327,6 +328,19 @@ try:
     studio.manager.rates.clear()
     check("多路速度可汇总", abs(agg["bytes_per_second"] - 3 * 1048576) < 1024 and agg["active"] == 2,
           str(agg))
+
+    # 实时采样断档时用近一分钟平均兜底：界面不该跳成「—」
+    studio.manager.rates.clear()
+    studio.manager.recent_bytes.clear()
+    studio.manager.note_bytes(60 * 1048576)
+    agg = studio.manager.aggregate_speed()
+    text = batch_module.BatchDownloader._speed_text(agg)
+    check("无实时采样时给平均速度", agg["bytes_per_second"] == 0 and agg["avg_bytes_per_second"] > 0,
+          str(agg))
+    check("平均速度带 ≈ 前缀", text.startswith("≈") and "MB/s" in text, text)
+    empty = batch_module.BatchDownloader._speed_text(
+        {"bytes_per_second": 0, "active": 0, "avg_bytes_per_second": 0})
+    check("完全空闲时速度为空", empty == "", repr(empty))
 finally:
     studio_server.shutdown()
     mock_server.shutdown()

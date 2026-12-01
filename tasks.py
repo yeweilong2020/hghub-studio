@@ -1,5 +1,6 @@
 """下载队列：视频、封面、元数据三类任务，SQLite 持久化。"""
 
+import collections
 import json
 import os
 import sqlite3
@@ -14,6 +15,9 @@ from logs import log
 from settings import DATA_DIR
 
 DB_PATH = DATA_DIR / "tasks.db"
+
+# 封面 / 元数据用的小线程数：它们很小、也不占下载槽，单独跑才不会被视频任务饿死，反之亦然
+SIDE_THREADS = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -99,11 +103,19 @@ class DownloadManager:
         self.processes = {}
         # 每个下载中的任务最近一次采样到的字节速率：(monotonic, bytes/s)
         self.rates = {}
+        # 已完成分集的字节流水，用来在没有实时采样时给出「近一分钟平均速度」
+        self.recent_bytes = collections.deque(maxlen=400)
         self.paused = False
         self._last_start = 0.0
         self._stop = threading.Event()
-        for index in range(threads):
-            thread = threading.Thread(target=self._worker, name="dl-%d" % index, daemon=True)
+        # 视频独占「下载槽」，封面/元数据走独立的小线程池。
+        # 以前三类任务共用一条队列 + metadata/cover 优先，结果 5000 多集视频永远抢不到槽，
+        # 表现就是「速度一直是 —」。
+        for index in range(max(1, threads)):
+            thread = threading.Thread(target=self._video_worker, name="dl-%d" % index, daemon=True)
+            thread.start()
+        for index in range(SIDE_THREADS):
+            thread = threading.Thread(target=self._side_worker, name="side-%d" % index, daemon=True)
             thread.start()
 
     # ------------------------------------------------------------- enqueue
@@ -223,8 +235,23 @@ class DownloadManager:
             paused = self.paused
         return {"counts": {row["status"]: row["count"] for row in rows}, "paused": paused}
 
-    def aggregate_speed(self, window=6.0):
-        """所有下载中的任务加起来的速度；超过 window 秒没更新的采样视为已结束。"""
+    def note_bytes(self, size):
+        """记一笔已完成分集的字节数，给近一分钟平均速度用。"""
+        try:
+            size = int(size)
+        except (TypeError, ValueError):
+            return
+        if size <= 0:
+            return
+        with self.lock:
+            self.recent_bytes.append((time.monotonic(), size))
+
+    def aggregate_speed(self, window=6.0, avg_window=60.0):
+        """所有下载中的任务加起来的速度；超过 window 秒没更新的采样视为已结束。
+
+        另外给一个近 avg_window 秒的平均吞吐：单集下完、下一集还没起来的那几秒里，
+        实时采样是 0，界面上就会闪成「—」，用平均速度兜一下更稳。
+        """
         now = time.monotonic()
         total = 0.0
         active = 0
@@ -235,38 +262,62 @@ class DownloadManager:
                     continue
                 total += bps
                 active += 1
-        return {"bytes_per_second": total, "active": active}
+            while self.recent_bytes and now - self.recent_bytes[0][0] > avg_window:
+                self.recent_bytes.popleft()
+            moved = float(sum(item[1] for item in self.recent_bytes))
+        avg = moved / avg_window if moved > 0 else 0.0
+        return {"bytes_per_second": total, "active": active,
+                "avg_bytes_per_second": avg}
 
     # -------------------------------------------------------------- worker
-    def _worker(self):
+    def _idle_wait(self, seconds=1.5):
+        with self.cond:
+            self.cond.wait(timeout=seconds)
+
+    def _video_worker(self):
+        """只领视频任务，并且先占下载槽再领，避免领到任务却卡在闸门上。"""
         while not self._stop.is_set():
-            task = self._claim()
-            if not task:
-                with self.cond:
-                    self.cond.wait(timeout=1.5)
-                continue
             settings = self.store.get()
             self.gate.set_limit(settings.get("workers", 1))
+            task = None
             with self.gate:
-                try:
-                    self._execute(task, settings)
-                except Exception as exc:  # noqa: BLE001
-                    log.error("任务 #%s 失败「%s」：%s", task["id"], task["title"], str(exc)[:300])
-                    self._finish(task["id"], "failed", error=str(exc)[:500])
-                finally:
-                    self.cancel_flags.pop(task["id"], None)
-                    self.processes.pop(task["id"], None)
-                    with self.lock:
-                        self.rates.pop(task["id"], None)
+                task = self._claim(("video",))
+                if task:
+                    self._run(task, settings)
+            if not task:
+                self._idle_wait(1.5)
 
-    def _claim(self):
+    def _side_worker(self):
+        """封面 / 元数据：不占下载槽，随到随做。"""
+        while not self._stop.is_set():
+            task = self._claim(("metadata", "cover"))
+            if not task:
+                self._idle_wait(2.0)
+                continue
+            self._run(task, self.store.get())
+
+    def _run(self, task, settings):
+        try:
+            self._execute(task, settings)
+        except Exception as exc:  # noqa: BLE001
+            log.error("任务 #%s 失败「%s」：%s", task["id"], task["title"], str(exc)[:300])
+            self._finish(task["id"], "failed", error=str(exc)[:500])
+        finally:
+            self.cancel_flags.pop(task["id"], None)
+            self.processes.pop(task["id"], None)
+            with self.lock:
+                self.rates.pop(task["id"], None)
+
+    def _claim(self, kinds=("metadata", "cover", "video")):
+        marks = ",".join("?" * len(kinds))
         with self.lock:
             if self.paused:
                 return None
             row = self.conn.execute(
-                "SELECT * FROM tasks WHERE status='queued'"
+                "SELECT * FROM tasks WHERE status='queued' AND kind IN (%s)"
                 " ORDER BY CASE kind WHEN 'metadata' THEN 0 WHEN 'cover' THEN 1 ELSE 2 END, id"
-                " LIMIT 1"
+                " LIMIT 1" % marks,
+                tuple(kinds),
             ).fetchone()
             if not row:
                 return None
@@ -484,3 +535,4 @@ class DownloadManager:
         size = target.stat().st_size
         log.info("下载完成「%s」→ %s（%.1f MB）", task["title"], target.name, size / 1048576)
         self._finish(task["id"], "done", size=size)
+        self.note_bytes(size)
