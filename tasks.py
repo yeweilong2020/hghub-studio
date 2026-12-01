@@ -42,6 +42,18 @@ def _now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def fmt_speed(bps):
+    """字节速率转人话：3.4 MB/s。"""
+    bps = max(0.0, float(bps or 0))
+    if bps >= 1048576:
+        return "%.1f MB/s" % (bps / 1048576)
+    if bps >= 1024:
+        return "%.0f KB/s" % (bps / 1024)
+    if bps > 0:
+        return "%.0f B/s" % bps
+    return "—"
+
+
 class ConcurrencyGate:
     def __init__(self, limit=1):
         self.limit = limit
@@ -85,6 +97,8 @@ class DownloadManager:
         self.gate = ConcurrencyGate(1)
         self.cancel_flags = {}
         self.processes = {}
+        # 每个下载中的任务最近一次采样到的字节速率：(monotonic, bytes/s)
+        self.rates = {}
         self.paused = False
         self._last_start = 0.0
         self._stop = threading.Event()
@@ -198,6 +212,31 @@ class DownloadManager:
         log.info("下载队列已%s", "暂停" if self.paused else "继续")
         return self.paused
 
+    # -------------------------------------------------------------- stats
+    def stats(self, kind="video"):
+        """队列计数（按状态）+ 暂停标记，给全量下载算进度用。"""
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT status, COUNT(*) AS count FROM tasks WHERE kind=? GROUP BY status",
+                (kind,),
+            ).fetchall()
+            paused = self.paused
+        return {"counts": {row["status"]: row["count"] for row in rows}, "paused": paused}
+
+    def aggregate_speed(self, window=6.0):
+        """所有下载中的任务加起来的速度；超过 window 秒没更新的采样视为已结束。"""
+        now = time.monotonic()
+        total = 0.0
+        active = 0
+        with self.lock:
+            for task_id, (stamp, bps) in list(self.rates.items()):
+                if now - stamp > window:
+                    self.rates.pop(task_id, None)
+                    continue
+                total += bps
+                active += 1
+        return {"bytes_per_second": total, "active": active}
+
     # -------------------------------------------------------------- worker
     def _worker(self):
         while not self._stop.is_set():
@@ -217,6 +256,8 @@ class DownloadManager:
                 finally:
                     self.cancel_flags.pop(task["id"], None)
                     self.processes.pop(task["id"], None)
+                    with self.lock:
+                        self.rates.pop(task["id"], None)
 
     def _claim(self):
         with self.lock:
@@ -372,7 +413,13 @@ class DownloadManager:
             raise RuntimeError("容器里没有 ffmpeg，请检查镜像")
         self.processes[task["id"]] = process
         errors = []
-        last_update = 0.0
+        # 进度与速度各自节流：ffmpeg 一个进度块里会连着发 out_time_ms / total_size / speed，
+        # 共用一个计时器的话后者永远被前者刷掉，速度就永远写不进去
+        last_progress_at = 0.0
+        last_speed_at = 0.0
+        last_size = 0
+        last_size_at = 0.0
+        rate = 0.0
         try:
             assert process.stdout is not None
             for line in process.stdout:
@@ -383,14 +430,34 @@ class DownloadManager:
                         seconds = int(line.split("=", 1)[1]) / 1_000_000
                     except ValueError:
                         seconds = 0
-                    if duration > 0 and now - last_update > 0.8:
+                    if duration > 0 and now - last_progress_at > 0.8:
                         self._update(task["id"], progress=min(99.0, seconds / duration * 100))
-                        last_update = now
+                        last_progress_at = now
+                elif line.startswith("total_size="):
+                    try:
+                        total = int(line.split("=", 1)[1])
+                    except ValueError:
+                        total = 0
+                    if total > 0:
+                        stamp = time.monotonic()
+                        if last_size_at and stamp - last_size_at >= 0.5:
+                            sample = (total - last_size) / (stamp - last_size_at)
+                            rate = sample if rate <= 0 else rate * 0.6 + sample * 0.4
+                            last_size, last_size_at = total, stamp
+                            with self.lock:
+                                self.rates[task["id"]] = (stamp, max(0.0, rate))
+                            if now - last_speed_at > 1.0:
+                                self._update(task["id"], speed=fmt_speed(rate), size=total)
+                                last_speed_at = now
+                        else:
+                            last_size, last_size_at = total, stamp
                 elif line.startswith("speed="):
-                    if now - last_update > 0.8:
-                        self._update(task["id"], speed=line.split("=", 1)[1].strip())
-                        last_update = now
-                elif line and not line.startswith(("frame=", "fps=", "bitrate=", "total_size=",
+                    raw = line.split("=", 1)[1].strip()
+                    # 还没采到字节（如假 ffmpeg 或极短文件）时，先用 ffmpeg 的倍速兜底
+                    if rate <= 0 and now - last_speed_at > 1.0:
+                        self._update(task["id"], speed=raw)
+                        last_speed_at = now
+                elif line and not line.startswith(("frame=", "fps=", "bitrate=",
                                                     "out_time_us=", "out_time=", "dup_frames=",
                                                     "drop_frames=", "progress=")):
                     errors.append(line)

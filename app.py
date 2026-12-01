@@ -17,12 +17,13 @@ from flask import Flask, Response, jsonify, render_template, request, stream_wit
 import hls
 import library
 import progress as progress_store
+from batch import BatchDownloader
 from library import LibraryError
 from logs import log, read_file as read_log_file, entries as log_entries, clear as clear_logs
 from settings import DATA_DIR, MEDIA_ROOT, is_authorized, store
 from tasks import DownloadManager
 
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.4.0"
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 
 # 筛选模式的扫描参数：源站是远端分页，本地要先扫若干页才能筛。
@@ -129,6 +130,8 @@ def clear_source_cache():
 
 
 manager = DownloadManager(store, source_for, threads=2)
+# 全量下载：只负责「扫目录 + 入队」，下载仍走上面这条队列
+batch_job = BatchDownloader(store, source_for, manager)
 log.info("hghub-studio %s 启动：数据目录 %s，媒体根目录 %s，源码 %s",
          APP_VERSION, DATA_DIR, MEDIA_ROOT, store.get().get("source_module"))
 
@@ -762,6 +765,8 @@ def cancel_task(task_id):
 
 @app.post("/api/tasks/clear")
 def clear_tasks():
+    if batch_job.is_active():
+        return _json_error("全量下载还在进行，跑完再清理已完成任务", 409, "BUSY")
     manager.clear_finished()
     return jsonify({"ok": True})
 
@@ -771,6 +776,23 @@ def pause_tasks():
     payload = request.get_json(silent=True) or {}
     paused = manager.set_paused(payload.get("paused", True))
     return jsonify({"ok": True, "paused": paused})
+
+
+# ------------------------------------------------------------- 全量下载
+@app.get("/api/batch")
+def batch_status():
+    return jsonify(batch_job.status())
+
+
+@app.post("/api/batch/start")
+def batch_start():
+    return jsonify(batch_job.start())
+
+
+@app.post("/api/batch/pause")
+def batch_pause():
+    payload = request.get_json(silent=True) or {}
+    return jsonify(batch_job.pause(payload.get("paused", True)))
 
 
 # ------------------------------------------------------------- 观看进度

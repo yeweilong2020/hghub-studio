@@ -35,6 +35,7 @@
     filtered: false,
     selected: new Set(),
     loading: false,
+    batch: null,
     detail: null,
     dirPath: "",
     player: { media: null, episode: 1, hls: null, token: 0, ready: false },
@@ -61,6 +62,14 @@
   function fmtNum(value) {
     const number = Number(value);
     if (!Number.isFinite(number) || number <= 0) return "—";
+    if (number >= 100000000) return (number / 100000000).toFixed(1) + "亿";
+    if (number >= 10000) return (number / 10000).toFixed(1) + "万";
+    return String(Math.round(number));
+  }
+
+  function fmtCount(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return "0";
     if (number >= 100000000) return (number / 100000000).toFixed(1) + "亿";
     if (number >= 10000) return (number / 10000).toFixed(1) + "万";
     return String(Math.round(number));
@@ -959,12 +968,15 @@
       const summary = data.summary || {};
       const total = Object.values(summary).reduce((sum, value) => sum + value, 0);
       const prefix = state.paused ? "已暂停 · " : "";
+      const speed = state.batch && state.batch.status === "running" && state.batch.speed
+        ? " · " + state.batch.speed : "";
       $("#taskSummary").textContent = total
-        ? prefix + `进行中 ${(summary.running || 0) + (summary.queued || 0)} · 完成 ${summary.done || 0} · 失败 ${summary.failed || 0}`
+        ? prefix + `进行中 ${(summary.running || 0) + (summary.queued || 0)} · 完成 ${summary.done || 0} · 失败 ${summary.failed || 0}${speed}`
         : prefix + "暂无任务";
       renderTasks();
       updatePlayerDownload();
       if (finished.length) refreshMarks(finished);
+      pollBatch();
     } catch (_) {
       /* 静默失败，不打断浏览 */
     }
@@ -1001,8 +1013,101 @@
     }).join("");
   }
 
-  async function requestDownload(mediaId, episodes, options = {}) {
-    if (!state.settings || !state.settings.authorized) {
+  // -------------------------------------------------------- batch (全量)
+  const BATCH_STATES = {
+    idle: { text: "未开始", cls: "idle", note: "把整个目录的作品逐集下到本地，已下载的自动跳过" },
+    running: { text: "下载中", cls: "running", note: "" },
+    paused: { text: "已暂停", cls: "paused", note: "暂停中，已入队的当前集会下完，不会再领新任务" },
+    done: { text: "已完成", cls: "done", note: "目录已扫完，队列也清空了" },
+    error: { text: "已中断", cls: "error", note: "" },
+  };
+
+  function fmtDuration(seconds) {
+    const value = Number(seconds);
+    if (!Number.isFinite(value) || value <= 0) return "—";
+    if (value < 60) return `${Math.round(value)} 秒`;
+    if (value < 3600) return `${Math.round(value / 60)} 分钟`;
+    const hours = Math.floor(value / 3600);
+    const minutes = Math.round((value % 3600) / 60);
+    return minutes ? `${hours} 小时 ${minutes} 分` : `${hours} 小时`;
+  }
+
+  function renderBatch() {
+    const batch = state.batch;
+    const bar = $("#batchBar");
+    if (!bar || !batch) return;
+    const meta = BATCH_STATES[batch.status] || BATCH_STATES.idle;
+    const pill = $("#batchState");
+    pill.textContent = meta.text;
+    pill.className = "batch-pill " + meta.cls;
+
+    const note = $("#batchNote");
+    const scanning = batch.phase === "scan" && batch.status === "running";
+    if (batch.error) {
+      note.textContent = batch.error;
+    } else if (meta.note) {
+      note.textContent = meta.note;
+    } else if (scanning) {
+      note.textContent = `正在扫目录并逐个入队（第 ${batch.page || 0}${batch.pages ? " / " + batch.pages : ""} 页）`;
+    } else if (batch.phase === "drain") {
+      note.textContent = "目录已扫完，正在把队列里剩下的分集下完";
+    } else {
+      note.textContent = meta.note;
+    }
+
+    $("#batchFill").style.width = `${Math.max(0, Math.min(100, Number(batch.percent) || 0))}%`;
+    $("#batchDone").textContent = fmtCount(batch.done || 0);
+    $("#batchTotal").textContent = batch.total ? fmtCount(batch.total) : "—";
+    $("#batchSpeed").textContent = batch.speed || "—";
+    $("#batchScan").textContent = batch.page || batch.pages
+      ? `${batch.page || 0} / ${batch.pages || "?"}`
+      : "—";
+    $("#batchEta").textContent = batch.remaining ? fmtDuration(batch.eta_seconds) : "—";
+    const queue = batch.queue || {};
+    $("#batchQueue").textContent = `队列 ${queue.queued || 0} 排队 · ${queue.running || 0} 下载中 · ${queue.failed || 0} 失败`;
+
+    const start = $("#batchStart");
+    const pause = $("#batchPause");
+    const running = batch.status === "running";
+    const paused = batch.status === "paused";
+    start.classList.toggle("hidden", running);
+    start.textContent = paused ? "继续全量下载" : (batch.status === "done" ? "再扫一遍" : "开始全量下载");
+    pause.classList.toggle("hidden", !running);
+    pause.textContent = "暂停";
+  }
+
+  async function pollBatch() {
+    try {
+      state.batch = await api("/api/batch");
+      renderBatch();
+    } catch (_) {
+      /* 静默失败，不打断浏览 */
+    }
+  }
+
+  async function startBatch() {
+    try {
+      state.batch = await postJson("/api/batch/start", {});
+      renderBatch();
+      toast(state.batch.status === "paused" ? "全量下载已继续" : "已开始全量下载，正在扫目录入队");
+      pollTasks();
+    } catch (error) {
+      toast(error.message || "启动失败");
+    }
+  }
+
+  async function pauseBatch(paused = true) {
+    try {
+      state.batch = await postJson("/api/batch/pause", { paused });
+      renderBatch();
+      toast(paused ? "全量下载已暂停" : "全量下载已继续");
+      pollTasks();
+    } catch (error) {
+      toast(error.message || "操作失败");
+    }
+  }
+
+  async function requestDownload(mediaId, episodes, options = {}) {    if (!state.settings || !state.settings.authorized) {
       toast("请先点击顶部横幅确认后解锁下载");
       window.scrollTo({ top: 0, behavior: "smooth" });
       return false;
@@ -1359,6 +1464,11 @@
       loadCatalog(true);
     });
 
+    const batchStartBtn = $("#batchStart");
+    if (batchStartBtn) batchStartBtn.onclick = () => startBatch();
+    const batchPauseBtn = $("#batchPause");
+    if (batchPauseBtn) batchPauseBtn.onclick = () => pauseBatch(true);
+
     const blurBtn = $("#toggleBlur");
     if (blurBtn) {
       blurBtn.onclick = () => {
@@ -1497,7 +1607,11 @@
     $("#closeSettings").onclick = closePanels;
     $("#refreshTasks").onclick = pollTasks;
     $("#clearTasks").onclick = async () => {
-      await api("/api/tasks/clear", { method: "POST" });
+      try {
+        await api("/api/tasks/clear", { method: "POST" });
+      } catch (error) {
+        toast(error.message || "清理失败");
+      }
       pollTasks();
     };
     $("#taskList").addEventListener("click", async (event) => {
@@ -1627,6 +1741,7 @@
       renderStateChips();
       applyAuth();
       await loadCatalog(true);
+      pollBatch();
       pollTasks();
       state.taskTimer = setInterval(pollTasks, 2500);
       handleHash();

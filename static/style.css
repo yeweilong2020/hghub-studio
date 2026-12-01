@@ -104,6 +104,38 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .chip.muted { background: #f2f4f7; color: var(--muted); }
 .chip.ok { background: #ecfdf3; color: #067647; }
 
+/* ----------------------------------------------------------- batch bar */
+.batchbar {
+  background: #fff; border: 1px solid var(--line); border-radius: 16px;
+  padding: 16px 18px 14px; margin-bottom: 4px;
+  box-shadow: 0 6px 20px rgba(16, 24, 40, .04);
+}
+.batch-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.batch-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.batch-title strong { font-size: 15px; letter-spacing: -.2px; }
+.batch-note { color: var(--muted); font-size: 12.5px; }
+.batch-pill {
+  font-size: 11.5px; line-height: 1; padding: 4px 9px; border-radius: 999px;
+  border: 1px solid transparent; white-space: nowrap;
+}
+.batch-pill.idle { background: #f2f4f7; color: #475467; border-color: #eaecf0; }
+.batch-pill.running { background: var(--blue-soft); color: var(--blue-dark); border-color: #c7d7fe; }
+.batch-pill.paused { background: #fffaeb; color: #b54708; border-color: #fedf89; }
+.batch-pill.done { background: #ecfdf3; color: #067647; border-color: #abefc6; }
+.batch-pill.error { background: #fef3f2; color: #b42318; border-color: #fecdca; }
+.batch-actions { display: flex; align-items: center; gap: 8px; }
+.batch-progress {
+  height: 7px; border-radius: 999px; background: #eef2f7; overflow: hidden; margin: 12px 0 10px;
+}
+.batch-progress i {
+  display: block; height: 100%; width: 0; border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb, #60a5fa);
+  transition: width .35s ease;
+}
+.batch-stats { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; }
+.batch-stats b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.batch-queue { margin-left: auto; color: #98a2b3; }
+
 /* ----------------------------------------------------------------- main */
 .main { max-width: 1440px; margin: 0 auto; padding: 22px 28px 80px; }
 .hero {
@@ -595,6 +627,9 @@ body.blur-covers img.detail-cover:hover {
   .banner { margin: 12px 16px 0; flex-direction: column; align-items: flex-start; }
   .filter-row { flex-wrap: wrap; }
   .filter-label { width: auto; }
+  .batchbar { padding: 14px; }
+  .batch-stats { gap: 12px; }
+  .batch-queue { margin-left: 0; width: 100%; }
 }
 @media (max-width: 560px) {
   .brand-text span { display: none; }

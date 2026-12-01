@@ -61,6 +61,28 @@
       </div>
     </section>
 
+    <section id="batchBar" class="batchbar" aria-live="polite">
+      <div class="batch-head">
+        <div class="batch-title">
+          <strong>全量下载</strong>
+          <span id="batchState" class="batch-pill idle">未开始</span>
+          <span id="batchNote" class="batch-note">把整个目录的作品逐集下到本地，已下载的自动跳过</span>
+        </div>
+        <div class="batch-actions">
+          <button id="batchPause" class="ghost small hidden" type="button">暂停</button>
+          <button id="batchStart" class="primary small" type="button">开始全量下载</button>
+        </div>
+      </div>
+      <div class="batch-progress"><i id="batchFill" style="width:0%"></i></div>
+      <div class="batch-stats">
+        <span>已下 <b id="batchDone">0</b> / <b id="batchTotal">0</b> 集</span>
+        <span>速度 <b id="batchSpeed">—</b></span>
+        <span>扫描 <b id="batchScan">0 / 0</b> 页</span>
+        <span>剩余 <b id="batchEta">—</b></span>
+        <span id="batchQueue" class="batch-queue"></span>
+      </div>
+    </section>
+
     <div class="toolbar">
       <div id="categories" class="chips"></div>
       <div class="toolbar-right">

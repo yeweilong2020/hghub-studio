@@ -265,6 +265,68 @@ try:
             break
         time.sleep(0.4)
     check("继续后暂停的任务跑完", bool(ep4) and ep4[0]["status"] == "done", str(ep4)[:150])
+
+    # --- 全量下载：启动 / 暂停 / 继续 / 跑完 ---
+    started = post("/api/batch/start")
+    body = started.json()
+    check("全量下载启动返回 running", started.status_code == 200 and body.get("status") == "running",
+          str(body.get("status")))
+    check("全量下载状态带进度字段", all(key in body for key in
+          ("percent", "total", "done", "remaining", "speed", "eta_seconds")), str(sorted(body))[:160])
+
+    deadline = time.time() + 25
+    scanned = {}
+    while time.time() < deadline:
+        scanned = get("/api/batch").json()
+        if scanned.get("works_seen", 0) >= 3:
+            break
+        time.sleep(0.3)
+    check("全量下载扫到作品并入队", scanned.get("works_seen", 0) >= 3, str(scanned.get("works_seen")))
+    check("全量下载累计入队集数", scanned.get("episodes_queued", 0) > 0, str(scanned.get("episodes_queued")))
+
+    paused_batch = post("/api/batch/pause", {"paused": True}).json()
+    check("全量下载可暂停", paused_batch.get("status") == "paused", str(paused_batch.get("status")))
+    check("暂停时队列一起停", paused_batch.get("queue_paused") is True)
+    page_at_pause = paused_batch.get("page", 0)
+    time.sleep(2.0)
+    still = get("/api/batch").json()
+    check("暂停后不再继续扫页", still.get("page", 0) == page_at_pause,
+          "%s -> %s" % (page_at_pause, still.get("page")))
+
+    resumed_batch = post("/api/batch/start").json()
+    check("全量下载可继续", resumed_batch.get("status") == "running", str(resumed_batch.get("status")))
+
+    deadline = time.time() + 60
+    final = {}
+    while time.time() < deadline:
+        final = get("/api/batch").json()
+        if final.get("status") == "done":
+            break
+        time.sleep(0.5)
+    check("全量下载最终跑完", final.get("status") == "done", str(final.get("status")))
+    check("全量下载扫完全部页", final.get("page") == final.get("pages"), "%s/%s" % (final.get("page"), final.get("pages")))
+    check("全量下载进度到 100%", float(final.get("percent") or 0) >= 99.0, str(final.get("percent")))
+    check("全量下载完成数等于队列总数", final.get("done") == final.get("total"),
+          "%s/%s" % (final.get("done"), final.get("total")))
+    check("全量下载记录结束时间", bool(final.get("finished_at")), str(final.get("finished_at")))
+
+    # 全量下载跑过后，多数作品应该已经落盘
+    status = post("/api/library/status", {"items": [{"id": "1", "title": "测试作品 01"},
+                                                   {"id": "2", "title": "测试作品 02"}]}).json()
+    lib = status.get("items") or {}
+    check("全量下载后作品已落盘",
+          any((lib.get(key) or {}).get("downloaded", 0) > 0 for key in ("1", "2")), str(status)[:200])
+
+    # --- 速度采样与格式化 ---
+    check("速度格式化 MB/s", tasks_module.fmt_speed(3.5 * 1048576) == "3.5 MB/s",
+          tasks_module.fmt_speed(3.5 * 1048576))
+    check("速度格式化 KB/s", tasks_module.fmt_speed(2048) == "2 KB/s", tasks_module.fmt_speed(2048))
+    studio.manager.rates[999999] = (time.monotonic(), 2 * 1048576)
+    studio.manager.rates[999998] = (time.monotonic(), 1048576)
+    agg = studio.manager.aggregate_speed()
+    studio.manager.rates.clear()
+    check("多路速度可汇总", abs(agg["bytes_per_second"] - 3 * 1048576) < 1024 and agg["active"] == 2,
+          str(agg))
 finally:
     studio_server.shutdown()
     mock_server.shutdown()

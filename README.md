@@ -6,7 +6,7 @@
 
 浏览目录 · 标签/下载状态筛选 · 竖屏短剧播放器 · 边看边下 · 断点续播 · 三件套落盘
 
-[![version](https://img.shields.io/badge/version-2.3.2-2563eb)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-2.4.0-2563eb)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![docker](https://img.shields.io/badge/docker-ready-2496ed?logo=docker&logoColor=white)](Dockerfile)
 [![tests](https://img.shields.io/badge/e2e-50%20passed-16a34a)](tests/e2e.py)
@@ -126,6 +126,21 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
 - 每 8 秒上报一次进度到 `data/watch.db`，暂停 / 切集 / 关播放器时补报
 - HLS 走同源代理，绕开源站 CORS 与 Referer 校验；`hls.js` 本地内置，不依赖 CDN
 
+### 全量下载
+
+首页顶部的控制条，一句话：**把整个目录的作品全部下到本地**，可以随时停、随时续。
+
+- **开始 / 暂停 / 继续**：`开始全量下载` 之后按页扫源站目录、逐部取详情、把所有分集塞进队列；
+  `暂停` 停在当前作品之前（已入队的当前集下完），`继续` 从断点那一页接着扫。
+- **看得见的进度**：总进度条 + `已下 X / Y 集` + `速度 3.4 MB/s` + `扫描 3 / 82 页` +
+  `剩余 约 2 小时` + 队列里排队/下载中/失败的数量。速度是真实字节速率（ffmpeg `total_size` 采样），
+  多路并发时是合计值。
+- **不重复下载**：每部作品入队前都会跳过盘上已有的分集，所以中途停掉再开、或者重启容器后继续，
+  不会把已经下好的再下一遍。
+- **断点落盘**：扫描进度写在 `data/batch.json`，服务重启后停在暂停态，点「继续」接着扫。
+- **共用一条队列**：全量下载只是“往队列里塞”，下载仍由原来的队列按 `workers` 并发执行，
+  和手动下载不会互相抢带宽、也不会撞车。
+
 ### 下载
 
 - **整部下载 / 选集下载 / 边看边下**：播放器右侧「下载本集」是显式按钮，点了才入队，播放不中断；
@@ -141,7 +156,7 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
 ### 运维
 
 - **运行日志**：内存最近 1200 条 + `data/logs/app.log`（2 MB × 3 轮转）+ 容器 stdout，页面抽屉实时看
-- **版本可见**：顶栏标题旁显示 `v2.3.2`，与镜像标签、`/api/bootstrap` 的 `version` 同源
+- **版本可见**：顶栏标题旁显示 `v2.4.0`，与镜像标签、`/api/bootstrap` 的 `version` 同源
 - **前端不缓存**：HTML 发 `no-store`，静态资源带 `?v=<版本号>`，升级后不会"改了看不到"
 - **健康检查**：`/healthz` + Dockerfile `HEALTHCHECK`，compose 里可直接依赖
 - **可选 Basic Auth**：`WEB_USER` / `WEB_PASS` 两个环境变量，局域网暴露时建议开
@@ -196,7 +211,8 @@ flowchart LR
 | `app.py` | 全部 HTTP 路由、模板注入、Basic Auth、SSRF 校验、限流式入队 | 不碰 ffmpeg，只入队 |
 | `sources/*.py` | 把某个站点的接口翻译成统一契约 | 只依赖 `requests`，产出纯 dict |
 | `hls.py` | 拉 m3u8 → 重写每一行 URL 为 `/api/hls?u=...` → 返回；分片直通 | 只允许公网主机，回环/内网默认拒绝 |
-| `tasks.py` | 一个后台线程 + 条件变量，claim → 下载 → 更新进度；`paused` 在 claim 处拦截 | 状态全在 `tasks.db`，可重启恢复 |
+| `tasks.py` | 一个后台线程 + 条件变量，claim → 下载 → 更新进度；`paused` 在 claim 处拦截；顺带采样字节速率给全量下载汇总 | 状态全在 `tasks.db`，可重启恢复 |
+| `batch.py` | 全量下载调度：逐页扫目录 → 逐部取详情 → 整部入队，可暂停可续跑 | 只入队不下载，状态在 `data/batch.json` |
 | `library.py` | 目录名净化、分集文件名、已下载扫描、封面解密缓存、metadata 组装 | 所有路径最终解析在 `/media` 之下 |
 | `progress.py` | 每集观看位置与完成标记 | 独立 `watch.db`，掉了不影响下载 |
 | `logs.py` | 统一日志入口，三路输出 | 2 MB × 3 轮转，避免塞爆 NAS 系统盘 |
@@ -426,6 +442,9 @@ class Source:
 | POST | `/api/tasks/<id>/cancel` | 取消单条任务 |
 | POST | `/api/tasks/clear` | 清除已完成 / 失败 / 取消 |
 | POST | `/api/tasks/pause` | `{paused: true\|false}`，暂停 / 继续整条队列 |
+| GET | `/api/batch` | 全量下载状态：`status` / `phase` / `page` / `pages` / `percent` / `speed` / `eta_seconds` / 队列计数 |
+| POST | `/api/batch/start` | 开始全量下载；已在暂停态则继续 |
+| POST | `/api/batch/pause` | `{paused: true\|false}`，暂停 / 继续（会连带暂停下载队列） |
 | POST | `/api/library/status` | `{ids: [...]}` 批量查已下载分集与观看位置 |
 | GET | `/api/progress?ids=` | 读观看进度 |
 | POST | `/api/progress` | 写观看进度 `{media_id, episode, position, duration}` |
@@ -509,6 +528,13 @@ curl -s "$BASE/api/logs?limit=20&level=WARNING" | jq '.items[].message'
 **去重**（`library.py` + `app.py`）
 入队前扫目标目录，`S01E***.mp4` 且 ≥ 1 MB 计为已下载（`< 1 MB` 视为上次中断的残 file，会重下）。
 `cover.jpg` / `metadata.json` 已存在则不重复入队。响应里 `skipped` 是跳过数，`force: true` 可强制重下。
+
+**全量下载为什么不另建一套下载器**（`batch.py`）
+全量下载只做两件事：扫目录、把作品拆成分集塞进现有队列。真正的下载、并发、去重、失败重试
+全部复用 `tasks.py`。这样暂停语义只有一处（队列的 `paused` 拦在 claim 上），不会出现
+"两套下载器抢带宽 / 同一集下两遍"。进度条按队列里的 `done+failed / 全部` 算，
+所以中途取消几条任务也会体现在进度上；扫描阶段总集数还会继续涨，占比按**高水位**显示，
+不会出现"越下进度越少"。
 
 **筛选为什么要"扫页"**（`app.py`）
 源站只有远端分页，没有服务端的标签/下载状态过滤，而「已下载」这个状态只存在于本地磁盘。

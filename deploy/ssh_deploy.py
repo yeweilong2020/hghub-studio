@@ -43,6 +43,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 覆盖会把端口打回 8080 并与 qbittorrent 冲突。
 FILES = [
     "app.py",
+    "batch.py",
     "settings.py",
     "hls.py",
     "tasks.py",
