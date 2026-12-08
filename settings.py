@@ -39,6 +39,11 @@ DEFAULT_SETTINGS = {
         {"id": "ai-manju", "label": "AI 漫剧"},
     ],
     "fanout_limit": 100,
+    "auto_download": False,
+    "auto_interval_minutes": 30,
+    "auto_scan_pages": 3,
+    "auto_max_per_scan": 50,
+    "undownloaded_first": True,
 }
 
 MODULE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
@@ -79,15 +84,15 @@ def validate(raw):
 
     try:
         workers = int(raw.get("workers", DEFAULT_SETTINGS["workers"]))
-    except (TypeError, ValueError):
-        raise ValueError("workers 必须是整数")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("workers 必须是整数") from exc
     if workers < 1 or workers > 2:
         raise ValueError("workers 只能是 1 或 2")
 
     try:
         delay = float(raw.get("delay_seconds", DEFAULT_SETTINGS["delay_seconds"]))
-    except (TypeError, ValueError):
-        raise ValueError("delay_seconds 必须是数字")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("delay_seconds 必须是数字") from exc
     if delay < 0 or delay > 30:
         raise ValueError("delay_seconds 必须在 0..30 之间")
 
@@ -127,9 +132,27 @@ def validate(raw):
 
     try:
         fanout = int(raw.get("fanout_limit", DEFAULT_SETTINGS["fanout_limit"]))
-    except (TypeError, ValueError):
-        raise ValueError("fanout_limit 必须是整数")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("fanout_limit 必须是整数") from exc
     fanout = max(1, min(fanout, 100))
+
+    try:
+        auto_interval = int(raw.get("auto_interval_minutes", DEFAULT_SETTINGS["auto_interval_minutes"]))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("auto_interval_minutes 必须是整数") from exc
+    auto_interval = max(5, min(auto_interval, 1440))
+
+    try:
+        auto_pages = int(raw.get("auto_scan_pages", DEFAULT_SETTINGS["auto_scan_pages"]))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("auto_scan_pages 必须是整数") from exc
+    auto_pages = max(1, min(auto_pages, 20))
+
+    try:
+        auto_max = int(raw.get("auto_max_per_scan", DEFAULT_SETTINGS["auto_max_per_scan"]))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("auto_max_per_scan 必须是整数") from exc
+    auto_max = max(1, min(auto_max, 500))
 
     return {
         "base_url": base_url,
@@ -147,6 +170,11 @@ def validate(raw):
         "cover_hosts": cover_hosts,
         "categories": clean_categories,
         "fanout_limit": fanout,
+        "auto_download": bool(raw.get("auto_download", False)),
+        "auto_interval_minutes": auto_interval,
+        "auto_scan_pages": auto_pages,
+        "auto_max_per_scan": auto_max,
+        "undownloaded_first": bool(raw.get("undownloaded_first", True)),
     }
 
 

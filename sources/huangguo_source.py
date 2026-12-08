@@ -62,7 +62,7 @@ class Source:
                 if attempt == 0:
                     time.sleep(0.8)
                     continue
-                raise last_error
+                raise last_error from exc
 
             if response.status_code in (404, 405):
                 raise SourceError("接口不存在", code=response.status_code)
@@ -71,8 +71,8 @@ class Source:
 
             try:
                 body = response.json()
-            except ValueError:
-                raise SourceError("上游返回的不是 JSON")
+            except ValueError as exc:
+                raise SourceError("上游返回的不是 JSON") from exc
 
             if isinstance(body, dict) and isinstance(body.get("status"), int):
                 if body["status"] != 1:

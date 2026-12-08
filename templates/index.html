@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#2563eb">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M12 9l12 7-12 7z' fill='%23fff'/%3E%3C/svg%3E">
   <title>内容库 · Media Studio</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=version) }}">
 </head>
@@ -80,6 +81,26 @@
         <span>扫描 <b id="batchScan">0 / 0</b> 页</span>
         <span>剩余 <b id="batchEta">—</b></span>
         <span id="batchQueue" class="batch-queue"></span>
+      </div>
+    </section>
+
+    <section id="autoBar" class="batchbar autobar" aria-live="polite">
+      <div class="batch-head">
+        <div class="batch-title">
+          <strong>自动追更</strong>
+          <span id="autoState" class="batch-pill idle">未开启</span>
+          <span id="autoNote" class="batch-note">定时检查源站新作品 / 新分集，自动加入下载队列</span>
+        </div>
+        <div class="batch-actions">
+          <button id="autoScan" class="ghost small" type="button">立即检查</button>
+          <button id="autoToggle" class="primary small" type="button">开启自动追更</button>
+        </div>
+      </div>
+      <div class="batch-stats">
+        <span>跟踪 <b id="autoKnown">0</b> 部</span>
+        <span>上次 <b id="autoLast">—</b></span>
+        <span>下次 <b id="autoNext">—</b></span>
+        <span id="autoResult" class="batch-queue"></span>
       </div>
     </section>
 
@@ -278,6 +299,28 @@
         </select>
       </div>
 
+      <div class="field">
+        <label class="inline-label"><input type="checkbox" id="undownloaded_first"> 未下载的作品排在首页最前</label>
+        <small>开启后目录按「未下载 → 部分下载 → 已下载」排序，同级保持源站顺序。</small>
+      </div>
+
+      <div class="field-grid">
+        <div class="field">
+          <label for="auto_interval_minutes">追更间隔（分钟）</label>
+          <input id="auto_interval_minutes" name="auto_interval_minutes" type="number" min="5" max="1440" step="5">
+        </div>
+        <div class="field">
+          <label for="auto_scan_pages">追更扫描页数</label>
+          <input id="auto_scan_pages" name="auto_scan_pages" type="number" min="1" max="20" step="1">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="auto_max_per_scan">每轮追更最多入队作品数</label>
+        <input id="auto_max_per_scan" name="auto_max_per_scan" type="number" min="1" max="500" step="1">
+        <small>超出的作品顺延到下一轮，不会漏；追更开关在首页「自动追更」栏。</small>
+      </div>
+
       <div class="form-actions">
         <button type="submit" class="primary">保存设置</button>
         <button type="button" id="closeSettings" class="ghost">关闭</button>
@@ -339,7 +382,7 @@
 
 <div id="toast" class="toast"></div>
 
-<script src="{{ url_for('static', filename='vendor/hls.min.js', v=version) }}"></script>
+<script>window.HLS_SRC = "{{ url_for('static', filename='vendor/hls.min.js', v=version) }}";</script>
 <script src="{{ url_for('static', filename='app.js', v=version) }}"></script>
 </body>
 </html>

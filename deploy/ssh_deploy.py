@@ -51,6 +51,9 @@ FILES = [
     "aes.py",
     "logs.py",
     "progress.py",
+    "auto.py",
+    "catalog_cache.py",
+    "enrich.py",
     "requirements.txt",
     "Dockerfile",
 ]

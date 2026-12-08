@@ -135,6 +135,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .batch-stats { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; }
 .batch-stats b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 .batch-queue { margin-left: auto; color: #98a2b3; }
+/* 自动追更栏：复用 batchbar 样式，只补一点间距与统计行留白 */
+.autobar { margin-top: 10px; }
+.autobar .batch-stats { margin-top: 10px; }
 
 /* ----------------------------------------------------------------- main */
 .main { max-width: 1440px; margin: 0 auto; padding: 22px 28px 80px; }

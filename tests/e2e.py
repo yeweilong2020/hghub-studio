@@ -7,7 +7,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -399,6 +398,47 @@ try:
     with studio.manager.lock:
         studio.manager.conn.execute("DELETE FROM tasks WHERE media_id='retry-test'")
         studio.manager.conn.commit()
+
+    # --- 2.6.0：未下载优先排序 ---
+    sorted_catalog = get("/api/catalog?page=1&size=10").json()
+    check("未下载优先默认开启", sorted_catalog.get("sorted") is True, str(sorted_catalog.get("sorted")))
+    ranks = []
+    for item in sorted_catalog["items"]:
+        lib = item.get("library") or {}
+        done = int(lib.get("downloaded") or 0)
+        total = int(lib.get("total") or item.get("episode_count") or 0)
+        ranks.append(0 if done <= 0 else (2 if total > 0 and done >= total else 1))
+    check("目录按下载状态排序", ranks == sorted(ranks), str(ranks))
+
+    off = post("/api/settings", {"undownloaded_first": False}).json()
+    check("排序开关可关闭", off.get("undownloaded_first") is False)
+    plain = get("/api/catalog?page=1&size=10").json()
+    check("关闭后回到源站顺序", not plain.get("sorted") and "stale" in plain, str(plain.get("sorted")))
+    post("/api/settings", {"undownloaded_first": True})
+
+    # --- 2.6.0：自动追更 ---
+    auto0 = get("/api/auto").json()
+    check("自动追更默认关闭", auto0.get("enabled") is False, str(auto0.get("enabled")))
+    auto1 = post("/api/auto/toggle", {"enabled": True}).json()
+    check("自动追更可开启", auto1.get("enabled") is True)
+    post("/api/auto/scan", {})
+    deadline = time.time() + 30
+    auto2 = {}
+    while time.time() < deadline:
+        auto2 = get("/api/auto").json()
+        if auto2.get("scans", 0) >= 1 and not auto2.get("scanning"):
+            break
+        time.sleep(0.3)
+    result = auto2.get("last_result") or {}
+    # 开启开关后调度线程可能立即自扫一轮基线，手动扫描是第二轮；
+    # 两轮都不该入队任何内容，这里断言累计事实而不是绑定某一轮
+    check("首轮追更只建立基线", auto2.get("baseline_done") is True
+          and result.get("episodes_queued", 0) == 0
+          and result.get("new_media", 0) == 0 and result.get("updated_media", 0) == 0,
+          str(result))
+    check("基线记录作品数", auto2.get("known_count", 0) > 0, str(auto2.get("known_count")))
+    auto3 = post("/api/auto/toggle", {"enabled": False}).json()
+    check("自动追更可关闭", auto3.get("enabled") is False)
 finally:
     studio_server.shutdown()
     mock_server.shutdown()

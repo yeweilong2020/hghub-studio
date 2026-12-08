@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import threading
+import time
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
@@ -17,7 +18,11 @@ USER_AGENT = (
 ALLOW_PRIVATE = os.environ.get("ALLOW_PRIVATE_HOSTS") == "1"
 
 _lock = threading.Lock()
-_dynamic_hosts = set()
+# 动态白名单：host -> 最近一次放行时间。带 TTL 和容量上限，
+# 避免长期运行后无限膨胀、旧 CDN 域名永久留在白名单里。
+_dynamic_hosts = {}
+DYNAMIC_HOST_TTL = 6 * 3600   # 6 小时没再出现就过期
+DYNAMIC_HOST_MAX = 512        # 最多保留多少个动态域名
 
 # 复用到 CDN 的连接：一个 3 分钟剧集要拉几十个 ts 分片，
 # 每次重新 TLS 握手会让起播和拖动都明显变慢。
@@ -72,16 +77,35 @@ def _hosts(settings):
     return hosts
 
 
+def _dynamic_allowed(host):
+    """调用方需持有 _lock。过期条目顺手清理。"""
+    stamp = _dynamic_hosts.get(host)
+    if stamp is None:
+        return False
+    if time.time() - stamp > DYNAMIC_HOST_TTL:
+        _dynamic_hosts.pop(host, None)
+        return False
+    return True
+
+
+def _touch_dynamic(host):
+    """调用方需持有 _lock。记录/续期，超容量时淘汰最旧的。"""
+    _dynamic_hosts[host] = time.time()
+    if len(_dynamic_hosts) > DYNAMIC_HOST_MAX:
+        oldest = min(_dynamic_hosts, key=_dynamic_hosts.get)
+        _dynamic_hosts.pop(oldest, None)
+
+
 def allow_url(url, settings, add=False):
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return False
     host = parsed.hostname.lower()
     with _lock:
-        if host in _dynamic_hosts or host in _hosts(settings):
+        if _dynamic_allowed(host) or host in _hosts(settings):
             return True
         if add and not _is_blocked(host):
-            _dynamic_hosts.add(host)
+            _touch_dynamic(host)
             return True
     return False
 
@@ -90,7 +114,7 @@ def remember(url):
     host = urlparse(url).hostname
     if host and not _is_blocked(host.lower()):
         with _lock:
-            _dynamic_hosts.add(host.lower())
+            _touch_dynamic(host.lower())
 
 
 def proxy_url(url):

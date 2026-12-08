@@ -42,7 +42,7 @@ def main() -> int:
                 look_for_keys=False, allow_agent=False)
 
     def run(cmd: str, sudo: bool = True, timeout: int = 1800, stdin_data: str | None = None):
-        wrapped = f'sudo -S -p "" bash -lc ' + "'" + cmd.replace("'", "'\"'\"'") + "'" if sudo else cmd
+        wrapped = 'sudo -S -p "" bash -lc ' + "'" + cmd.replace("'", "'\"'\"'") + "'" if sudo else cmd
         sin, sout, serr = cli.exec_command(wrapped, timeout=timeout)
         sin.write(PASS + "\n")
         sin.flush()

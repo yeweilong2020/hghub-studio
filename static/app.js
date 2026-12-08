@@ -1,4 +1,3 @@
-/* global Hls */
 (() => {
   "use strict";
 
@@ -33,9 +32,11 @@
     scanned: 0,
     exhausted: true,
     filtered: false,
+    sorted: false,
     selected: new Set(),
     loading: false,
     batch: null,
+    auto: null,
     detail: null,
     dirPath: "",
     player: { media: null, episode: 1, hls: null, token: 0, ready: false },
@@ -142,6 +143,25 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+  }
+
+  // hls.js 只有播放器用得到（400KB+），改为点播放时再动态加载，首屏不再被它拖慢
+  let hlsPromise = null;
+  function ensureHls() {
+    if (window.Hls) return Promise.resolve(window.Hls);
+    if (!hlsPromise) {
+      hlsPromise = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = window.HLS_SRC || "static/vendor/hls.min.js";
+        script.onload = () => (window.Hls ? resolve(window.Hls) : reject(new Error("播放组件加载失败")));
+        script.onerror = () => {
+          hlsPromise = null;
+          reject(new Error("播放组件加载失败（缺 static/vendor/hls.min.js）"));
+        };
+        document.head.appendChild(script);
+      });
+    }
+    return hlsPromise;
   }
 
   function coverOf(item) {
@@ -300,6 +320,15 @@
     return !!state.tag || state.downloadState !== "all";
   }
 
+  // 「未下载优先」开启时，无筛选也走扫描视图（后端统一排序后再分页）
+  function sortedMode() {
+    return !!(state.settings && state.settings.undownloaded_first);
+  }
+
+  function scanMode() {
+    return filtersActive() || sortedMode();
+  }
+
   function mergeTagPool(items) {
     (items || []).forEach((item) => {
       (item.tags || []).forEach((raw) => {
@@ -345,8 +374,13 @@
     if (clear) clear.classList.toggle("hidden", !active);
     if (!note) return;
     if (!active) {
-      note.classList.add("hidden");
-      note.textContent = "";
+      if (state.sorted && state.scanned) {
+        note.textContent = `未下载优先 · 已扫 ${state.scanned} 部${state.exhausted ? "，源站已扫完" : "，源站还有更多"}`;
+        note.classList.remove("hidden");
+      } else {
+        note.classList.add("hidden");
+        note.textContent = "";
+      }
       return;
     }
     const parts = [];
@@ -438,7 +472,7 @@
     if (!pager) return;
     const pages = Number(state.pages) || 0;
     const page = Math.max(1, Number(state.page) || 1);
-    const canScanMore = filtersActive() && !state.exhausted && page >= pages;
+    const canScanMore = scanMode() && !state.exhausted && page >= pages;
 
     pager.classList.toggle("hidden", pages <= 1);
     const nums = $("#pagerNums");
@@ -470,7 +504,9 @@
     } else if (pages > 1) {
       hint.textContent = `第 ${page} / ${pages} 页 · 共 ${fmtNum(state.total)} 部`;
     } else if (state.items.length) {
-      hint.textContent = filtersActive() ? `筛选命中 ${state.total} 部，已扫全部` : "已经到底了";
+      hint.textContent = filtersActive()
+        ? `筛选命中 ${state.total} 部，已扫全部`
+        : (state.sorted ? `未下载优先 · 共 ${state.total} 部` : "已经到底了");
     } else {
       hint.textContent = "";
     }
@@ -534,7 +570,7 @@
     if (state.query) params.set("q", state.query);
     if (state.tag) params.set("tag", state.tag);
     if (state.downloadState !== "all") params.set("state", state.downloadState);
-    if (filtersActive()) params.set("scan", state.scanPages);
+    if (scanMode()) params.set("scan", state.scanPages);
     try {
       const data = await api("/api/catalog?" + params.toString());
       const incoming = data.items || [];
@@ -544,6 +580,7 @@
       state.pages = data.pages || 0;
       state.total = Number.isFinite(data.total) ? data.total : state.total;
       state.filtered = !!data.filtered;
+      state.sorted = !!data.sorted;
       state.scanned = Number(data.scanned || 0);
       state.exhausted = data.exhausted !== false;
       if (Array.isArray(data.tags) && data.tags.length) {
@@ -562,7 +599,9 @@
         ? `“${state.query}” 的搜索结果，共 ${state.total || incoming.length} 部`
         : (filtersActive()
           ? `筛选结果 ${state.total} 部${state.scanned ? `（已扫 ${state.scanned} 部）` : ""}`
-          : "从配置的源读取目录，支持搜索、在线播放与按集下载。");
+          : (state.sorted && state.scanned
+            ? `未下载优先 · 已扫 ${state.scanned} 部，新内容自动靠前`
+            : "从配置的源读取目录，支持搜索、在线播放与按集下载。"));
       if (reset) scheduleMarkRefresh();
       else scrollToGrid();
     } catch (error) {
@@ -808,35 +847,44 @@
       if (info.format === "mp4") {
         video.src = info.url;
         startPlayback();
-      } else if (window.Hls && Hls.isSupported()) {
-        const hls = new Hls({ maxBufferLength: 40, backBufferLength: 30 });
-        state.player.hls = hls;
-        let recoveries = 0;
-        hls.loadSource(info.url);
-        hls.attachMedia(video);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (token === state.player.token) startPlayback();
-        });
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          if (recoveries < 2 && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            recoveries += 1;
-            hls.startLoad();
-          } else if (recoveries < 2 && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            recoveries += 1;
-            hls.recoverMediaError();
-          } else {
-            $("#playerStatus").textContent = "播放失败：" + (data.details || "未知错误");
-            hls.destroy();
-          }
-        });
-      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-        video.src = info.url;
-        startPlayback();
       } else {
-        $("#playerStatus").textContent = window.Hls
-          ? "当前浏览器不支持 HLS 播放"
-          : "播放组件未加载（缺 static/vendor/hls.min.js），请检查镜像是否完整";
+        let HlsLib = null;
+        try {
+          HlsLib = await ensureHls();
+        } catch (_) {
+          HlsLib = null;
+        }
+        if (token !== state.player.token) return;
+        if (HlsLib && HlsLib.isSupported()) {
+          const hls = new HlsLib({ maxBufferLength: 40, backBufferLength: 30 });
+          state.player.hls = hls;
+          let recoveries = 0;
+          hls.loadSource(info.url);
+          hls.attachMedia(video);
+          hls.on(HlsLib.Events.MANIFEST_PARSED, () => {
+            if (token === state.player.token) startPlayback();
+          });
+          hls.on(HlsLib.Events.ERROR, (_event, data) => {
+            if (!data.fatal) return;
+            if (recoveries < 2 && data.type === HlsLib.ErrorTypes.NETWORK_ERROR) {
+              recoveries += 1;
+              hls.startLoad();
+            } else if (recoveries < 2 && data.type === HlsLib.ErrorTypes.MEDIA_ERROR) {
+              recoveries += 1;
+              hls.recoverMediaError();
+            } else {
+              $("#playerStatus").textContent = "播放失败：" + (data.details || "未知错误");
+              hls.destroy();
+            }
+          });
+        } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+          video.src = info.url;
+          startPlayback();
+        } else {
+          $("#playerStatus").textContent = HlsLib
+            ? "当前浏览器不支持 HLS 播放"
+            : "播放组件未加载（缺 static/vendor/hls.min.js），请检查镜像是否完整";
+        }
       }
     } catch (error) {
       if (token !== state.player.token) return;
@@ -980,6 +1028,7 @@
       updatePlayerDownload();
       if (finished.length) refreshMarks(finished);
       pollBatch();
+      pollAuto();
     } catch (_) {
       /* 静默失败，不打断浏览 */
     }
@@ -1132,6 +1181,82 @@
       renderBatch();
       toast(paused ? "全量下载已暂停" : "全量下载已继续");
       pollTasks();
+    } catch (error) {
+      toast(error.message || "操作失败");
+    }
+  }
+
+  // -------------------------------------------------------- auto (自动追更)
+  function renderAuto() {
+    const auto = state.auto;
+    const bar = $("#autoBar");
+    if (!bar || !auto) return;
+    const pill = $("#autoState");
+    if (auto.scanning) {
+      pill.textContent = "检查中";
+      pill.className = "batch-pill running";
+    } else if (auto.enabled) {
+      pill.textContent = "已开启";
+      pill.className = "batch-pill done";
+    } else {
+      pill.textContent = "未开启";
+      pill.className = "batch-pill idle";
+    }
+    const toggle = $("#autoToggle");
+    toggle.textContent = auto.enabled ? "关闭自动追更" : "开启自动追更";
+    toggle.classList.toggle("primary", !auto.enabled);
+    toggle.classList.toggle("ghost", auto.enabled);
+
+    const note = $("#autoNote");
+    if (auto.error) {
+      note.textContent = "上次检查失败：" + auto.error;
+    } else if (!auto.baseline_done) {
+      note.textContent = "开启后首轮只记录现有作品，不下载存量内容；之后的新更新自动入队";
+    } else {
+      note.textContent = `每 ${auto.interval_minutes} 分钟检查源站前 ${auto.scan_pages} 页，新作品 / 新分集自动入队`;
+    }
+    $("#autoKnown").textContent = fmtCount(auto.known_count || 0);
+    $("#autoLast").textContent = auto.last_scan_at || "—";
+    $("#autoNext").textContent = auto.enabled ? (auto.next_scan_at || "即将") : "—";
+    const result = auto.last_result;
+    $("#autoResult").textContent = result
+      ? (result.skipped
+        ? result.skipped
+        : (result.baseline
+          ? `基线已建立：${result.seen} 部`
+          : `新 ${result.new_media || 0} 部 · 更新 ${result.updated_media || 0} 部 · 入队 ${result.episodes_queued || 0} 集`))
+      : "";
+  }
+
+  async function pollAuto() {
+    try {
+      state.auto = await api("/api/auto");
+      renderAuto();
+    } catch (_) {
+      /* 静默失败，不打断浏览 */
+    }
+  }
+
+  async function toggleAuto() {
+    try {
+      const enabled = !(state.auto && state.auto.enabled);
+      state.auto = await postJson("/api/auto/toggle", { enabled });
+      renderAuto();
+      toast(enabled
+        ? (state.auto.baseline_done ? "自动追更已开启" : "自动追更已开启：首轮只建立基线，不下载存量内容")
+        : "自动追更已关闭");
+      pollTasks();
+    } catch (error) {
+      toast(error.message || "操作失败");
+    }
+  }
+
+  async function scanAutoNow() {
+    try {
+      state.auto = await postJson("/api/auto/scan", {});
+      renderAuto();
+      toast("正在检查更新…");
+      setTimeout(pollAuto, 1500);
     } catch (error) {
       toast(error.message || "操作失败");
     }
@@ -1295,6 +1420,10 @@
     $("#workers").value = String(settings.workers || 1);
     $("#delay_seconds").value = settings.delay_seconds ?? 1.5;
     $("#codec_prefer").value = settings.codec_prefer || "h264";
+    $("#undownloaded_first").checked = settings.undownloaded_first !== false;
+    $("#auto_interval_minutes").value = settings.auto_interval_minutes ?? 30;
+    $("#auto_scan_pages").value = settings.auto_scan_pages ?? 3;
+    $("#auto_max_per_scan").value = settings.auto_max_per_scan ?? 50;
     $("#settingsHint").textContent = "";
     $("#dirBrowser").classList.add("hidden");
     openPanel("settingsDrawer");
@@ -1310,16 +1439,22 @@
       workers: Number($("#workers").value),
       delay_seconds: Number($("#delay_seconds").value),
       codec_prefer: $("#codec_prefer").value,
+      undownloaded_first: $("#undownloaded_first").checked,
+      auto_interval_minutes: Number($("#auto_interval_minutes").value),
+      auto_scan_pages: Number($("#auto_scan_pages").value),
+      auto_max_per_scan: Number($("#auto_max_per_scan").value),
     };
     try {
       const saved = await postJson("/api/settings", payload);
       const sourceChanged = state.settings.base_url !== saved.base_url
         || state.settings.source_module !== saved.source_module;
+      const sortChanged = !!state.settings.undownloaded_first !== !!saved.undownloaded_first;
       state.settings = saved;
       applyAuth();
       toast("设置已保存");
       $("#settingsHint").textContent = "已保存到 data/settings.json";
-      if (sourceChanged) loadCatalog(true);
+      if (sourceChanged || sortChanged) loadCatalog(true);
+      pollAuto();
     } catch (error) {
       toast(error.message || "保存失败");
       $("#settingsHint").textContent = error.message;
@@ -1498,6 +1633,11 @@
     if (batchStartBtn) batchStartBtn.onclick = () => startBatch();
     const batchPauseBtn = $("#batchPause");
     if (batchPauseBtn) batchPauseBtn.onclick = () => pauseBatch(true);
+
+    const autoToggleBtn = $("#autoToggle");
+    if (autoToggleBtn) autoToggleBtn.onclick = () => toggleAuto();
+    const autoScanBtn = $("#autoScan");
+    if (autoScanBtn) autoScanBtn.onclick = () => scanAutoNow();
 
     const blurBtn = $("#toggleBlur");
     if (blurBtn) {
@@ -1756,19 +1896,10 @@
   }
 
   // ------------------------------------------------------------------ init
-  // 播放组件自检：hls.js 没加载成功时提前提示，别等点了播放才黑屏
-  function checkPlayerAssets() {
-    if (window.Hls) return true;
-    if (document.createElement("video").canPlayType("application/vnd.apple.mpegurl")) return true;
-    toast("播放组件未加载，在线播放不可用（缺 static/vendor/hls.min.js）");
-    return false;
-  }
-
   async function init() {
     bindEvents();
     bindPlayerEvents();
     applyBlur(blurPref());
-    checkPlayerAssets();
     try {
       const data = await api("/api/bootstrap");
       state.settings = data.settings;
@@ -1778,6 +1909,7 @@
       applyAuth();
       await loadCatalog(true);
       pollBatch();
+      pollAuto();
       pollTasks();
       state.taskTimer = setInterval(pollTasks, 2500);
       handleHash();

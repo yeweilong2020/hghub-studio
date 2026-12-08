@@ -1,4 +1,17 @@
-"""纯 Python AES-CBC 解密（只用于封面，小数据量，避免 C 扩展依赖）。"""
+"""AES-CBC 解密（只用于封面）。
+
+优先使用 cryptography 的 C 实现（200KB 约 1ms）；未安装时回退到
+本文件内置的纯 Python 实现（同数据约 14s，仅作应急兜底）。
+两条路径都不做 PKCS7 去填充，输出字节完全一致。
+"""
+
+try:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    _HAS_CRYPTO = True
+except ImportError:  # pragma: no cover - 取决于部署环境
+    Cipher = None
+    _HAS_CRYPTO = False
 
 SBOX = [
     0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
@@ -107,11 +120,7 @@ def _decrypt_block(block, keys, rounds):
     return bytes(state)
 
 
-def aes_cbc_decrypt(data, key, iv):
-    if len(iv) != 16:
-        raise ValueError("IV 必须是 16 字节")
-    if not data or len(data) % 16:
-        raise ValueError("密文长度必须是 16 的倍数")
+def _pure_python_decrypt(data, key, iv):
     keys, rounds = _expand_key(key)
     previous = iv
     output = bytearray()
@@ -121,3 +130,14 @@ def aes_cbc_decrypt(data, key, iv):
         output.extend(left ^ right for left, right in zip(plain, previous))
         previous = block
     return bytes(output)
+
+
+def aes_cbc_decrypt(data, key, iv):
+    if len(iv) != 16:
+        raise ValueError("IV 必须是 16 字节")
+    if not data or len(data) % 16:
+        raise ValueError("密文长度必须是 16 的倍数")
+    if _HAS_CRYPTO:
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        return decryptor.update(data) + decryptor.finalize()
+    return _pure_python_decrypt(data, key, iv)

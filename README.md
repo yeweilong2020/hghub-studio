@@ -4,12 +4,12 @@
 
 **自托管的媒体目录工作台：浏览 → 竖屏播放 → 按集下载，一站式落盘到你的 NAS。**
 
-浏览目录 · 标签/下载状态筛选 · 竖屏短剧播放器 · 边看边下 · 断点续播 · 三件套落盘
+浏览目录 · 标签/下载状态筛选 · 未下载优先 · 自动追更 · 竖屏短剧播放器 · 边看边下 · 断点续播 · 三件套落盘
 
-[![version](https://img.shields.io/badge/version-2.5.0-2563eb)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-2.6.0-2563eb)](CHANGELOG.md)
 [![python](https://img.shields.io/badge/python-3.12-3776ab?logo=python&logoColor=white)](https://www.python.org/)
 [![docker](https://img.shields.io/badge/docker-ready-2496ed?logo=docker&logoColor=white)](Dockerfile)
-[![tests](https://img.shields.io/badge/e2e-50%20passed-16a34a)](tests/e2e.py)
+[![tests](https://img.shields.io/badge/e2e-85%20passed-16a34a)](tests/e2e.py)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
 </div>
@@ -112,6 +112,8 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
 - **页码条翻页**：底部 `‹ 上一页` + 可点选页码 + `下一页 ›`，页数多时折成 `1 2 3 4 … 82`；翻页替换列表并回到顶部，不是无限累加
 - **标签筛选**：工具条下方一行标签 chips（带命中数），点一下只看该标签，再点取消；11 个以上标签自动按数量排序取前 14
 - **下载状态筛选**：全部 / 未下载 / 已下载 / 部分下载，与标签可自由组合，一键「清除筛选」
+- **未下载优先**（默认开）：目录按「未下载 → 部分下载 → 已下载」稳定排序，同级保持源站顺序；
+  所有页共用同一份扫描结果再分页，不会出现第 1 页和后面页排序口径不一致；设置里可关
 - 筛选会显示扫描范围（`已扫 120 部，源站还有更多`），当前范围筛完后单独给「再扫 5 页继续找」按钮，和翻页互不干扰
 - 卡片展示封面、标签、集数、评分、播放量
 - 右侧详情抽屉：简介、作者、发布时间、播放/点赞/评论、分集网格
@@ -124,7 +126,8 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
 - 切集手势：舞台内**上滑下一集 / 下滑上一集**（避开底部 84px 原生控制条区域），桌面支持 `↑ ↓ ← →` 与鼠标滚轮
 - 播完自动下一集；打开作品时自动续播到上次位置（偏差 > 5 秒才跳）
 - 每 8 秒上报一次进度到 `data/watch.db`，暂停 / 切集 / 关播放器时补报
-- HLS 走同源代理，绕开源站 CORS 与 Referer 校验；`hls.js` 本地内置，不依赖 CDN
+- HLS 走同源代理，绕开源站 CORS 与 Referer 校验；`hls.js` 本地内置不依赖 CDN，
+  且改为**点播放时才懒加载**（400KB+ 不再拖慢首屏）
 
 ### 全量下载
 
@@ -142,6 +145,20 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
   和手动下载不会互相抢带宽、也不会撞车。
 - **视频不和封面抢槽**：封面/元数据走独立的小线程池，视频独占下载槽，
   所以即使目录里还有大量封面待补，视频也会一直下、速度一直有数。
+
+### 自动追更
+
+首页「全量下载」下方的控制条，一句话：**源站有新作品 / 新分集时自动入队下载**。
+
+- **开启 / 关闭 / 立即检查**：三个按钮都在控制条上；旁边实时显示跟踪作品数、上次/下次检查时间、
+  上轮结果（新 N 部 · 更新 N 部 · 入队 N 集）。
+- **首轮只建基线**：第一次开启只记录现有作品的集数，**不下载存量内容**；之后的每轮扫描
+  才把新作品（全部集数）和已知作品的新增集入队，不会一开开关就全量下载。
+- **定时扫描**：默认每 30 分钟扫源站前 3 页（间隔/页数/每轮上限都在设置里可调），
+  每部之间按 `delay_seconds` 限速；与全量下载互斥，batch 在跑时本轮自动跳过。
+- **共用一条队列**：和全量下载同一取向——只负责「发现 + 入队」，去重、暂停、失败重试都在原队列里。
+- **断点落盘**：基线与运行状态写 `data/auto.json`，重启不丢；超出每轮上限的作品顺延到下一轮，不会漏。
+- **接口**：`GET /api/auto`、`POST /api/auto/toggle`、`POST /api/auto/scan`（可传 `reset: true` 重建基线）。
 
 ### 下载
 
@@ -163,11 +180,11 @@ hghub-studio 是一个用 Flask 写的单容器应用，解决的问题很具体
 ### 运维
 
 - **运行日志**：内存最近 1200 条 + `data/logs/app.log`（2 MB × 3 轮转）+ 容器 stdout，页面抽屉实时看
-- **版本可见**：顶栏标题旁显示 `v2.5.0`，与镜像标签、`/api/bootstrap` 的 `version` 同源
+- **版本可见**：顶栏标题旁显示 `v2.6.0`，与镜像标签、`/api/bootstrap` 的 `version` 同源
 - **前端不缓存**：HTML 发 `no-store`，静态资源带 `?v=<版本号>`，升级后不会"改了看不到"
 - **健康检查**：`/healthz` + Dockerfile `HEALTHCHECK`，compose 里可直接依赖
 - **可选 Basic Auth**：`WEB_USER` / `WEB_PASS` 两个环境变量，局域网暴露时建议开
-- **单容器**：waitress 起 8 线程，无反向代理也能直接跑
+- **单容器**：waitress 起 24 线程，无反向代理也能直接跑
 
 ---
 
@@ -181,6 +198,9 @@ flowchart LR
 
     subgraph app[Flask / waitress 容器]
         API[app.py<br/>路由 + SSRF 白名单]
+        CC[catalog_cache.py<br/>三级缓存 + 筛选扫描]
+        EN[enrich.py<br/>库状态标记]
+        AUTO[auto.py<br/>自动追更]
         SRC[sources/*.py<br/>源适配器（可插拔）]
         HLS[hls.py<br/>m3u8 重写 / 分片代理]
         TQ[tasks.py<br/>SQLite 队列 + worker]
@@ -198,7 +218,9 @@ flowchart LR
     CDN[(视频 / 封面 CDN)]
 
     UI -->|JSON| API
-    API --> SRC --> UPSTREAM
+    API --> CC --> SRC --> UPSTREAM
+    API --> EN
+    API --> AUTO --> SRC
     API --> HLS
     UI -->|video src| HLS --> CDN
     API --> TQ
@@ -215,7 +237,10 @@ flowchart LR
 
 | 模块 | 职责 | 关键约束 |
 |---|---|---|
-| `app.py` | 全部 HTTP 路由、模板注入、Basic Auth、SSRF 校验、限流式入队 | 不碰 ffmpeg，只入队 |
+| `app.py` | HTTP 路由、模板注入、Basic Auth（恒时比较）、SSRF 校验、限流式入队 | 不碰 ffmpeg，只入队 |
+| `catalog_cache.py` | 目录三级缓存（内存/磁盘快照/源站）、筛选扫页、未下载优先排序 | 源工厂由 app 启动时注入，不反向依赖 app |
+| `enrich.py` | 给目录/详情条目并发补「已下载/已观看」标记 | 只依赖 library 与 progress |
+| `auto.py` | 自动追更：定时扫源站前 N 页，新作品/新集入队；首轮只建基线 | 只入队不下载，状态在 `data/auto.json` |
 | `sources/*.py` | 把某个站点的接口翻译成统一契约 | 只依赖 `requests`，产出纯 dict |
 | `hls.py` | 拉 m3u8 → 重写每一行 URL 为 `/api/hls?u=...` → 返回；分片直通 | 只允许公网主机，回环/内网默认拒绝 |
 | `tasks.py` | 一个后台线程 + 条件变量，claim → 下载 → 更新进度；`paused` 在 claim 处拦截；顺带采样字节速率给全量下载汇总 | 状态全在 `tasks.db`，可重启恢复 |
@@ -331,6 +356,11 @@ PYTHONPATH=. .venv/Scripts/python.exe tests/preview_server.py
 | `cover_hosts` | [str] | `/api/cover` 允许拉取的域名白名单 |
 | `categories` | [{id,label}] | 顶部分类 chips |
 | `fanout_limit` | int | 单次下载最多多少集，默认 100 |
+| `undownloaded_first` | bool | 未下载优先排序，默认 `true` |
+| `auto_download` | bool | 自动追更开关，默认 `false`（页面控制条切换） |
+| `auto_interval_minutes` | int | 追更间隔，5..1440，默认 30 |
+| `auto_scan_pages` | int | 每轮追更扫源站前 N 页，1..20，默认 3 |
+| `auto_max_per_scan` | int | 每轮最多入队多少部作品，1..500，默认 50；超出顺延下轮 |
 | `authorization_reference` | str | 自用备注（合同号/授权单号），不参与鉴权 |
 
 ---
@@ -453,6 +483,9 @@ class Source:
 | GET | `/api/batch` | 全量下载状态：`status` / `phase` / `page` / `pages` / `percent` / `speed` / `eta_seconds` / 队列计数 |
 | POST | `/api/batch/start` | 开始全量下载；已在暂停态则继续 |
 | POST | `/api/batch/pause` | `{paused: true\|false}`，暂停 / 继续（会连带暂停下载队列） |
+| GET | `/api/auto` | 自动追更状态：`enabled` / `scanning` / `baseline_done` / `known_count` / `last_result` / `next_scan_at` |
+| POST | `/api/auto/toggle` | `{enabled: true\|false}`，开关自动追更（首轮只建基线） |
+| POST | `/api/auto/scan` | `{reset?: true}`，立即检查一轮；`reset` 重建基线 |
 | POST | `/api/library/status` | `{ids: [...]}` 批量查已下载分集与观看位置 |
 | GET | `/api/progress?ids=` | 读观看进度 |
 | POST | `/api/progress` | 写观看进度 `{media_id, episode, position, duration}` |
@@ -497,7 +530,7 @@ curl -s "$BASE/api/logs?limit=20&level=WARNING" | jq '.items[].message'
 
 ## 几个关键实现
 
-**三层缓存与并发控制**（`app.py` + `library.py` + `hls.py`）
+**三层缓存与并发控制**（`catalog_cache.py` + `library.py` + `hls.py`）
 
 源站是远端分页接口，高峰期单次列表请求要几秒。为了让"点一下"不等，做了分层：
 
@@ -544,7 +577,7 @@ curl -s "$BASE/api/logs?limit=20&level=WARNING" | jq '.items[].message'
 所以中途取消几条任务也会体现在进度上；扫描阶段总集数还会继续涨，占比按**高水位**显示，
 不会出现"越下进度越少"。
 
-**筛选为什么要"扫页"**（`app.py`）
+**筛选为什么要"扫页"**（`catalog_cache.py`）
 源站只有远端分页，没有服务端的标签/下载状态过滤，而「已下载」这个状态只存在于本地磁盘。
 所以筛选模式的做法是：**先扫源站前 N 页（默认 5 页）→ 逐项补本地库状态 → 内存里过滤 → 再按页切片**。
 返回里带 `scanned`（扫了多少部）、`exhausted`（源站是否已扫完）、`tags`（当前扫描范围的标签分布），
@@ -625,7 +658,7 @@ GITHUB_TOKEN=ghp_xxx GH_REPO=yourname/hghub-studio python deploy/push_github.py
 
 ## 本地开发与测试
 
-### 端到端自检（50 项）
+### 端到端自检（85 项）
 
 ```bash
 PYTHONPATH=. .venv/Scripts/python.exe tests/e2e.py
@@ -641,11 +674,23 @@ PYTHONPATH=. .venv/Scripts/python.exe tests/e2e.py
 - 日志有下载与启动记录
 - 暂停后**不领取**新任务、继续后**跑完**、列表接口如实反映 `paused`
 - 标签筛选只命中带该标签的作品、不存在的标签筛出空、标签 + 下载状态组合、筛选结果分页
+- 未下载优先排序（默认开、排序正确、可关、关后回源站顺序）
+- 自动追更（默认关、可开关、首轮只建基线不入队、基线记录作品数）
 
 ```
-50 checks, 0 failed
+85 checks, 0 failed
 ALL CHECKS PASSED
 ```
+
+### 单测 / API 测试与静态检查
+
+```bash
+.venv/Scripts/python.exe -m pytest     # 23 个用例：aes/settings/catalog_cache/hls 纯函数 + Flask test client API
+.venv/Scripts/python.exe -m ruff check .   # 静态检查，配置在 pyproject.toml
+```
+
+CI（`.github/workflows/ci.yml`）在 ubuntu / windows 上跑 ruff + pytest + e2e 三件套。
+依赖区间约束在 `requirements.txt`，可复现构建用 `requirements-lock.txt`。
 
 ### 交互预览（不需要外网）
 
@@ -765,3 +810,5 @@ HTML 是 `no-store`、静态资源带版本号，硬刷新一次即可（`Ctrl/C
 ## License
 
 [MIT](LICENSE) © 2026 Yeweilong
+
+> AI生成

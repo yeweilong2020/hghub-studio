@@ -3,6 +3,7 @@
 import collections
 import json
 import os
+import queue
 import sqlite3
 import subprocess
 import threading
@@ -24,6 +25,9 @@ MAX_ATTEMPTS = 3
 RETRY_BACKOFF = (15, 60, 180)
 # 这些是明确的确定性错误，重试只是白烧带宽和时间
 NON_RETRYABLE = ("没有可用的播放地址", "文件已存在", "HTTP 404")
+
+# ffmpeg 超过这个秒数没有任何输出就判为卡死，杀掉重来，不永久占用 worker
+FFMPEG_STALL_SECONDS = 180
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -521,7 +525,7 @@ class DownloadManager:
             probe.write_bytes(b"ok")
             probe.unlink()
         except OSError as exc:
-            raise RuntimeError("目标目录不可写：%s（%s）" % (folder, exc))
+            raise RuntimeError("目标目录不可写：%s（%s）" % (folder, exc)) from exc
         headers = "Referer: %s\r\nUser-Agent: %s\r\n" % (
             settings.get("referer", ""), library.USER_AGENT,
         )
@@ -542,8 +546,8 @@ class DownloadManager:
                 command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1,
             )
-        except FileNotFoundError:
-            raise RuntimeError("容器里没有 ffmpeg，请检查镜像")
+        except FileNotFoundError as exc:
+            raise RuntimeError("容器里没有 ffmpeg，请检查镜像") from exc
         self.processes[task["id"]] = process
         errors = []
         # 进度与速度各自节流：ffmpeg 一个进度块里会连着发 out_time_ms / total_size / speed，
@@ -553,9 +557,33 @@ class DownloadManager:
         last_size = 0
         last_size_at = 0.0
         rate = 0.0
+        # 读线程 + 队列：主循环每秒醒来检查取消/停滞，
+        # ffmpeg 卡死无输出时不再永久占用 worker
+        lines = queue.Queue()
+
+        def _pump():
+            try:
+                for raw in process.stdout:
+                    lines.put(raw)
+            finally:
+                lines.put(None)
+
+        threading.Thread(target=_pump, name="ffmpeg-out-%s" % task["id"], daemon=True).start()
+        last_output = time.monotonic()
         try:
-            assert process.stdout is not None
-            for line in process.stdout:
+            while True:
+                try:
+                    line = lines.get(timeout=1.0)
+                except queue.Empty:
+                    if self.cancel_flags.get(task["id"]):
+                        process.terminate()
+                    if time.monotonic() - last_output > FFMPEG_STALL_SECONDS:
+                        process.kill()
+                        raise RuntimeError("ffmpeg 超过 %d 秒无输出，已中止" % FFMPEG_STALL_SECONDS) from None
+                    continue
+                if line is None:
+                    break
+                last_output = time.monotonic()
                 line = line.strip()
                 now = time.time()
                 if line.startswith("out_time_ms="):

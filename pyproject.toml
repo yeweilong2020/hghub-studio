@@ -1,0 +1,22 @@
+# 工程化配置：ruff（lint/format）+ pytest。项目本体仍是「单容器脚本式」布局，不做成安装包。
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["static/vendor", "tests/assets", "sources/custom_source.py.example"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = [
+    "E501",   # 行长由 formatter 兜底，中文注释容易超
+    "B008",   # Flask 路由里常见的函数调用默认值
+    "B905",   # zip(strict=...) 对旧代码噪音大
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"

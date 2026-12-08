@@ -58,11 +58,11 @@ def call(method: str, path: str, payload=None, tries: int = 4):
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:400]
             if attempt == tries:
-                raise SystemExit(f"{method} {path} -> {exc.code} {detail}")
+                raise SystemExit(f"{method} {path} -> {exc.code} {detail}") from exc
             time.sleep(2 * attempt)
         except Exception as exc:  # noqa: BLE001
             if attempt == tries:
-                raise SystemExit(f"{method} {path} -> {exc}")
+                raise SystemExit(f"{method} {path} -> {exc}") from exc
             time.sleep(2 * attempt)
     raise AssertionError("unreachable")
 
