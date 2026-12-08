@@ -33,6 +33,10 @@
     exhausted: true,
     filtered: false,
     sorted: false,
+    // 全站索引：indexed=本次结果来自本地全站索引；index=索引构建状态
+    indexed: false,
+    index: null,
+    indexTimer: null,
     selected: new Set(),
     loading: false,
     batch: null,
@@ -373,9 +377,20 @@
     const active = filtersActive();
     if (clear) clear.classList.toggle("hidden", !active);
     if (!note) return;
+
+    // 全站索引可用时，不再说「已扫 N 部」，直接给真实全量口径
+    const index = state.index || null;
+    const indexNote = index && index.ready
+      ? `全站索引 ${fmtNum(index.items)} 部${index.building ? " · 更新中" : ""}`
+      : (index && index.building
+        ? `正在建立全站索引${index.progress && index.progress.pages ? `（${index.progress.page}/${index.progress.pages} 页）` : "…"}`
+        : "");
+
     if (!active) {
-      if (state.sorted && state.scanned) {
-        note.textContent = `未下载优先 · 已扫 ${state.scanned} 部${state.exhausted ? "，源站已扫完" : "，源站还有更多"}`;
+      if (state.sorted && (state.indexed || state.scanned)) {
+        note.textContent = state.indexed
+          ? `未下载优先 · ${indexNote || `共 ${state.total} 部`}`
+          : `未下载优先 · 已扫 ${state.scanned} 部${state.exhausted ? "，源站已扫完" : "，源站还有更多"}`;
         note.classList.remove("hidden");
       } else {
         note.classList.add("hidden");
@@ -388,7 +403,9 @@
     const stateLabel = (DOWNLOAD_STATES.find((item) => item.id === state.downloadState) || {}).label;
     if (state.downloadState !== "all") parts.push(stateLabel);
     let text = `筛选：${parts.join(" + ")} · 命中 ${state.total} 部`;
-    if (state.filtered && state.scanned) {
+    if (state.indexed) {
+      if (indexNote) text += `（${indexNote}）`;
+    } else if (state.filtered && state.scanned) {
       text += `（已扫 ${state.scanned} 部${state.exhausted ? "，源站已扫完" : "，源站还有更多"}）`;
       if (!state.exhausted && state.page >= state.pages) {
         text += " · 点下方「再扫 5 页」继续找";
@@ -414,6 +431,31 @@
     )).join("");
   }
 
+  // 封面加载失败：自动退避重试两次，再失败才出占位块。
+  // 以前是 onerror 直接把图藏掉、什么都不做，所以源站偶尔超时一次，
+  // 这张封面在本次页面生命周期里就永远是空白，只能整页刷新。
+  function hideCover(img) {
+    img.style.display = "none";
+    const holder = img.parentElement && img.parentElement.querySelector(".placeholder");
+    if (holder) holder.style.display = "grid";
+  }
+
+  function coverError(img) {
+    const base = img.dataset.src || img.getAttribute("src") || "";
+    const tries = Number(img.dataset.tries || 0);
+    if (!base || tries >= 2) {
+      hideCover(img);
+      return;
+    }
+    img.dataset.tries = String(tries + 1);
+    setTimeout(() => {
+      if (!img.isConnected) return;
+      const sep = base.includes("?") ? "&" : "?";
+      img.src = `${base}${sep}_r=${tries + 1}&_t=${Date.now()}`;
+    }, 400 * Math.pow(3, tries));
+  }
+  window.coverError = coverError;
+
   function cardHtml(item) {
     const cover = coverOf(item);
     const selected = state.selected.has(item.id);
@@ -421,7 +463,7 @@
       .map((tag) => `<span class="tag">${escapeHtml(tag)}</span>`).join("");
     const rank = item.rank ? `<span class="card-rank">#${escapeHtml(item.rank)}</span>` : "";
     const img = cover
-      ? `<img loading="lazy" decoding="async" src="${escapeHtml(cover)}" alt="" onerror="this.style.display='none';this.parentElement.querySelector('.placeholder').style.display='grid'">`
+      ? `<img loading="lazy" decoding="async" src="${escapeHtml(cover)}" data-src="${escapeHtml(cover)}" alt="" onerror="coverError(this)">`
       : "";
     const lib = item.library || {};
     const fullBadge = lib.complete ? '<span class="card-done">✓ 已下载</span>' : "";
@@ -472,7 +514,8 @@
     if (!pager) return;
     const pages = Number(state.pages) || 0;
     const page = Math.max(1, Number(state.page) || 1);
-    const canScanMore = scanMode() && !state.exhausted && page >= pages;
+    // 全站索引模式下已经覆盖源站全部作品，「再扫 5 页」没有意义
+    const canScanMore = !state.indexed && scanMode() && !state.exhausted && page >= pages;
 
     pager.classList.toggle("hidden", pages <= 1);
     const nums = $("#pagerNums");
@@ -505,7 +548,7 @@
       hint.textContent = `第 ${page} / ${pages} 页 · 共 ${fmtNum(state.total)} 部`;
     } else if (state.items.length) {
       hint.textContent = filtersActive()
-        ? `筛选命中 ${state.total} 部，已扫全部`
+        ? `筛选命中 ${state.total} 部，已覆盖全站`
         : (state.sorted ? `未下载优先 · 共 ${state.total} 部` : "已经到底了");
     } else {
       hint.textContent = "";
@@ -538,6 +581,29 @@
     if (next === state.page && state.items.length) return;
     state.page = next;
     loadCatalog(false);
+  }
+
+  // 全站索引在后台构建时，每 3 秒问一次进度；建完自动重拉当前页，
+  // 用户不用手动刷新就能看到「从 240 部变成全站 9600 部」。
+  function scheduleIndexPoll() {
+    clearTimeout(state.indexTimer);
+    const index = state.index;
+    if (!index || !index.building) return;
+    state.indexTimer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ category: state.category || "all" });
+        const status = await api("/api/catalog/index?" + params.toString());
+        state.index = status;
+        if (status.building) {
+          updateFilterNote();
+          scheduleIndexPoll();
+          return;
+        }
+        if (!state.loading) loadCatalog(false);
+      } catch (error) {
+        scheduleIndexPoll();
+      }
+    }, 3000);
   }
 
   async function loadCatalog(reset = false) {
@@ -583,6 +649,8 @@
       state.sorted = !!data.sorted;
       state.scanned = Number(data.scanned || 0);
       state.exhausted = data.exhausted !== false;
+      state.indexed = !!data.indexed;
+      state.index = data.index || null;
       if (Array.isArray(data.tags) && data.tags.length) {
         // 筛选模式下服务端会给当前扫描范围的标签分布，用它覆盖本地累计
         state.tagPool = {};
@@ -595,13 +663,16 @@
       renderGrid();
       renderTagChips();
       updateFilterNote();
+      scheduleIndexPoll();
       $("#heroSub").textContent = state.query
         ? `“${state.query}” 的搜索结果，共 ${state.total || incoming.length} 部`
-        : (filtersActive()
-          ? `筛选结果 ${state.total} 部${state.scanned ? `（已扫 ${state.scanned} 部）` : ""}`
-          : (state.sorted && state.scanned
-            ? `未下载优先 · 已扫 ${state.scanned} 部，新内容自动靠前`
-            : "从配置的源读取目录，支持搜索、在线播放与按集下载。"));
+        : (state.indexed
+          ? `全站 ${fmtNum(state.index ? state.index.items : state.total)} 部${filtersActive() ? `，筛选命中 ${state.total} 部` : "，未下载优先"}`
+          : (filtersActive()
+            ? `筛选结果 ${state.total} 部${state.scanned ? `（已扫 ${state.scanned} 部）` : ""}`
+            : (state.sorted && state.scanned
+              ? `未下载优先 · 已扫 ${state.scanned} 部，新内容自动靠前`
+              : "从配置的源读取目录，支持搜索、在线播放与按集下载。")));
       if (reset) scheduleMarkRefresh();
       else scrollToGrid();
     } catch (error) {
@@ -708,7 +779,7 @@
 
     $("#detailBody").innerHTML = `
       <div class="detail-top">
-        ${cover ? `<img class="detail-cover" src="${escapeHtml(cover)}" alt="">` : '<div class="detail-cover"></div>'}
+        ${cover ? `<img class="detail-cover" src="${escapeHtml(cover)}" data-src="${escapeHtml(cover)}" alt="" onerror="coverError(this)">` : '<div class="detail-cover"></div>'}
         <div class="detail-info">
           <h3>${escapeHtml(detail.title)}</h3>
           <div class="detail-tags">${tags}</div>

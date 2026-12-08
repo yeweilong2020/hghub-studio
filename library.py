@@ -24,6 +24,9 @@ MAX_COVER_BYTES = 20 * 1024 * 1024
 # 封面抓取超时（连接, 读取）。以前是单个 25s：24 张图并发时会把 worker 线程全占住，
 # 页面点哪儿都要排队。改成快速失败，慢图直接让前端出占位块。
 COVER_TIMEOUT = (3.05, 8)
+# 一屏 24 张封面同时回源，源站图床对并发很敏感：放开打容易整片超时，
+# 表现就是「封面一半刷不出来」。限制同时在抓的数量，排队的总会轮到。
+COVER_FETCH_SEM = threading.BoundedSemaphore(6)
 
 _SESSION = None
 _SESSION_LOCK = threading.Lock()
@@ -261,6 +264,21 @@ def invalidate_episodes(media_id=None, title=None):
             _episode_cache.pop(key, None)
 
 
+def peek_index(media_id, title):
+    """只读持久索引，绝不触发扫盘。
+
+    全站排序（未下载优先）要一次判断上千部作品的下载状态，逐个 stat 会把
+    云盘 FUSE 打满。这里只做一次内存字典查找：索引里没有 = 从没下载过，
+    对「未下载优先」的语义来说恰好是正确的判断。
+    """
+    name = dir_name(media_id, title)
+    with _index_lock:
+        row = _read_index().get(name)
+    if not row:
+        return None
+    return row[0]
+
+
 def scan_episodes(settings, media_id, title):
     """强制扫盘。下载前的去重判断必须准确，不能吃索引的 5 分钟延迟。"""
     try:
@@ -417,15 +435,16 @@ def fetch_cover(url, settings):
                 pass
             return old
 
-    response = _session().get(
-        url,
-        headers={"User-Agent": USER_AGENT, "Referer": settings.get("referer", "")},
-        timeout=COVER_TIMEOUT,
-    )
-    response.raise_for_status()
-    if len(response.content) > MAX_COVER_BYTES:
-        raise LibraryError("封面文件超过 20MB")
-    raw = response.content
+    with COVER_FETCH_SEM:
+        response = _session().get(
+            url,
+            headers={"User-Agent": USER_AGENT, "Referer": settings.get("referer", "")},
+            timeout=COVER_TIMEOUT,
+        )
+        response.raise_for_status()
+        if len(response.content) > MAX_COVER_BYTES:
+            raise LibraryError("封面文件超过 20MB")
+        raw = response.content
 
     ext = _image_ext(raw)
     if not ext:

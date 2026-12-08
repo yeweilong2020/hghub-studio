@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import catalog_index
 import enrich
 from logs import log
 from settings import DATA_DIR
@@ -259,13 +260,27 @@ def fetch_batches(settings, indexes, size, category, query, sort):
 
 def filtered_catalog(settings, page, size, category, query, sort, tags, state, scan_pages,
                      sort_undownloaded=False):
-    """先扫源站 N 页 → 补库状态 → 按标签/下载状态过滤 →（可选未下载优先）→ 再按页切片。
+    """筛选目录：优先用全站索引，索引没建好时回退到临时扫页并触发后台建索引。
 
-    扫页按 SCAN_CONCURRENCY 一批并发，源站慢时也能把筛选压到一两秒内；
-    途中某一页失败就停在那里，用已扫到的数据出结果，不整体报错。
-    sort_undownloaded=True 时做稳定三级排序：未下载 → 部分 → 已下载，
-    同级保持源站顺序；所有页共用同一份扫描结果，分页语义一致。
+    历史做法是「扫源站 N 页 → 内存筛选 → 分页」，受 scan_pages 上限（20 页 ×
+    48 条 = 960 部）限制，源站更大的部分永远筛不到。现在改成查本地全站索引：
+    覆盖范围等于源站真实总数，排序和分页语义也一致。
+
+    回退路径只在两种情况走：索引首次还没建好（此时后台已在构建，前端轮询即可
+    看到全量），以及带搜索词的查询（源站 search 接口本身分页，索引不参与）。
     """
+    namespace = category or "all"
+
+    # 搜索走源站 search 接口，索引里没有全文检索能力，保持原有扫页逻辑
+    if not query:
+        result = catalog_index.query(
+            settings, namespace, tags, state, sort_undownloaded, page, size
+        )
+        if result is not None:
+            return result
+        # 索引还没建好：拉起后台构建，同时先用旧办法给一屏结果
+        catalog_index.build(namespace)
+
     scanned, upstream_pages, upstream_total = [], 0, 0
     index = 1
     while index <= scan_pages:
@@ -312,4 +327,7 @@ def filtered_catalog(settings, page, size, category, query, sort, tags, state, s
         "exhausted": upstream_pages > 0 and scan_pages >= upstream_pages,
         "tags": tag_histogram(by_state),
         "state": state,
+        # 索引构建中：前端据此提示「正在建立全站索引」，并在完成后自动刷新
+        "indexed": False,
+        "index": catalog_index.status(namespace),
     }

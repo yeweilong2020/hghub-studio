@@ -4,6 +4,7 @@ import copy
 import hmac
 import importlib
 import importlib.util
+import ipaddress
 import os
 import re
 import sys
@@ -14,6 +15,7 @@ from urllib.parse import urlparse
 from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 
 import catalog_cache
+import catalog_index
 import enrich
 import hls
 import library
@@ -25,7 +27,7 @@ from logs import log, read_file as read_log_file, entries as log_entries, clear 
 from settings import DATA_DIR, MEDIA_ROOT, is_authorized, store
 from tasks import DownloadManager
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 MAX_PLAYLIST_BYTES = 8 * 1024 * 1024
 
 # 筛选模式的扫描参数：源站是远端分页，本地要先扫若干页才能筛。
@@ -121,12 +123,15 @@ def clear_source_cache():
     with _source_lock:
         _module_cache.clear()
     catalog_cache.clear()
+    catalog_index.clear()
 
 
 manager = DownloadManager(store, source_for, threads=2)
 # 全量下载：只负责「扫目录 + 入队」，下载仍走上面这条队列
 batch_job = BatchDownloader(store, source_for, manager)
 catalog_cache.init(source_for)
+catalog_index.init(source_for)
+catalog_index.set_settings_provider(store.get)
 # 自动追更：定时扫源站前 N 页，新作品/新集自动入队（开关在页面 autoBar）
 auto_job = AutoDownloader(store, source_for, manager, batch_job)
 log.info("hghub-studio %s 启动：数据目录 %s，媒体根目录 %s，源码 %s",
@@ -147,16 +152,104 @@ def _json_error(message, status=400, code=None):
     return jsonify({"error": message, "code": code}), status
 
 
+def _private_host(host):
+    """判断主机名是否指向内网/环回/保留地址。"""
+    name = str(host or "").strip().lower().rstrip(".")
+    if not name:
+        return True
+    if name in ("localhost", "localhost.localdomain") or name.endswith(
+        (".localhost", ".local", ".internal", ".lan", ".home")
+    ):
+        return True
+    try:
+        address = ipaddress.ip_address(name)
+    except ValueError:
+        # 不带点号的裸主机名（nas、router 之类）只可能在内网解析
+        return "." not in name
+    return (
+        address.is_private or address.is_loopback or address.is_link_local
+        or address.is_reserved or address.is_multicast or address.is_unspecified
+    )
+
+
+def _host_of(url):
+    try:
+        parsed = urlparse(str(url or ""))
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            return parsed.hostname.lower()
+    except ValueError:
+        pass
+    return None
+
+
+def _registered_domain(host):
+    """粗略取注册域：pic.qnlycc.cn → qnlycc.cn，处理 com.cn / co.uk 这类二级后缀。"""
+    parts = [part for part in str(host or "").lower().split(".") if part]
+    if len(parts) <= 2:
+        return ".".join(parts)
+    if len(parts) >= 3 and parts[-2] in ("com", "net", "org", "gov", "edu", "co") \
+            and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+# 源站亲口返回过的封面域名。图床会换 CDN 域名（pic./img./cdn. 轮着来），
+# 写死在 cover_hosts 里迟早失效，表现就是整片封面 404 刷不出来。
+# 这里登记列表接口实际给出的域名：既跟得上变化，又不会放开任意第三方地址
+# ——从没在源站数据里出现过的域名（比如被诱导请求的 evil.example）仍然拒绝。
+_seen_cover_hosts = set()
+_seen_cover_lock = threading.Lock()
+
+
+def remember_cover_hosts(items):
+    """把一批作品里出现的封面/头像域名记进白名单。"""
+    found = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        holders = [item.get("cover")]
+        author = item.get("author")
+        if isinstance(author, dict):
+            holders.append(author.get("avatar"))
+        for holder in holders:
+            if isinstance(holder, dict):
+                host = _host_of(holder.get("raw")) or _host_of(holder.get("url"))
+                if host:
+                    found.add(host)
+    if found:
+        with _seen_cover_lock:
+            _seen_cover_hosts.update(found)
+
+
 def _cover_allowed(url, settings):
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    """封面代理白名单。
+
+    放行条件（任一成立）：
+      1. 精确命中 cover_hosts 或源站 base_url 的域名；
+      2. 与白名单域名同注册域（源站把 pic. 换成 img. 不用改配置）；
+      3. 源站列表/详情接口亲口返回过的封面域名；
+      4. ALLOW_PRIVATE_HOSTS=1 且目标是内网地址（本地测试 / 内网图床）。
+
+    其余一律 404，保持对任意第三方地址的拦截。
+    """
+    host = _host_of(url)
+    if not host:
         return False
-    host = parsed.hostname.lower()
     allowed = {str(item).lower() for item in settings.get("cover_hosts", [])}
     base_host = urlparse(settings.get("base_url", "")).hostname
     if base_host:
         allowed.add(base_host.lower())
-    return host in allowed
+    if host in allowed:
+        return True
+    domain = _registered_domain(host)
+    if domain and any(_registered_domain(item) == domain for item in allowed):
+        return True
+    with _seen_cover_lock:
+        if host in _seen_cover_hosts:
+            return True
+    if os.environ.get("ALLOW_PRIVATE_HOSTS") == "1" and _private_host(host):
+        return True
+    return False
 
 
 @app.before_request
@@ -241,7 +334,9 @@ def catalog():
         t1 = time.time()
         data = dict(data)
         data["stale"] = from_snapshot
-        enrich.enrich_many(settings, data.get("items") or [])
+        items = data.get("items") or []
+        enrich.enrich_many(settings, items)
+        remember_cover_hosts(items)
         response = jsonify(data)
         if request.args.get("debug") == "1":
             response.headers["X-Timing"] = "fetch=%.3f enrich=%.3f total=%.3f" % (
@@ -250,14 +345,33 @@ def catalog():
         return response
 
     try:
-        return jsonify(catalog_cache.filtered_catalog(
+        result = catalog_cache.filtered_catalog(
             settings, page, size, category, query, sort, tags, state, scan_pages,
             sort_undownloaded=sorted_first,
-        ))
+        )
     except Exception as exc:  # noqa: BLE001
         log.error("筛选目录失败（tag=%s state=%s）：%s", ",".join(sorted(tags)), state, str(exc)[:300])
         return _json_error(str(exc), 502, "UPSTREAM")
+    remember_cover_hosts(result.get("items") or [])
+    return jsonify(result)
 
+
+
+@app.get("/api/catalog/index")
+def catalog_index_status():
+    """全站索引构建状态，前端用来显示进度并在完成后自动刷新。"""
+    namespace = (request.args.get("category") or "all").strip() or "all"
+    return jsonify(catalog_index.status(namespace))
+
+
+@app.post("/api/catalog/index/build")
+def catalog_index_build():
+    """手动重建全站索引。force=True 时忽略 30 分钟新鲜度强制重扫。"""
+    payload = request.get_json(silent=True) or {}
+    namespace = str(payload.get("category") or "all").strip() or "all"
+    started = catalog_index.build(namespace, force=bool(payload.get("force")))
+    log.info("手动%s全站索引：%s", "重建" if payload.get("force") else "刷新", namespace)
+    return jsonify({"ok": True, "started": started, **catalog_index.status(namespace)})
 
 
 @app.get("/api/media/<media_id>")
@@ -284,6 +398,7 @@ def media_detail(media_id):
     state["complete"] = bool(episodes) and len(done) >= len(episodes)
     state["watching"] = state["watched"]
     detail["library"] = state
+    remember_cover_hosts([detail])
     return jsonify(detail)
 
 
@@ -329,8 +444,10 @@ def cover():
         # 源站慢或挂掉时不占着 worker 线程干等；给浏览器 60s 后再试
         log.warning("封面抓取失败：%s", str(exc)[:200])
         # mimetype 不给 text/plain 的话会被 after_request 当成 HTML 页面套上 no-store
+        # 失败结果不能缓存：以前是 max-age=60，一次超时会让这张图整整一分钟都是空白，
+        # 前端重试也拿不到新结果。改成 no-store，让下一次请求真的回源重抓。
         return Response("Cover Fetch Failed", 502, mimetype="text/plain",
-                        headers={"Cache-Control": "public, max-age=60"})
+                        headers={"Cache-Control": "no-store"})
     mime = {
         ".jpg": "image/jpeg", ".png": "image/png",
         ".webp": "image/webp", ".gif": "image/gif",
