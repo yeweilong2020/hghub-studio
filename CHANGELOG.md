@@ -2,6 +2,15 @@
 
 版本号与 `app.py` 里的 `APP_VERSION`、顶栏显示的 `vX.Y.Z`、镜像 tag 三者保持一致。
 
+## 2.7.1
+
+修 2.7.0 镜像起不来的问题。
+
+- `Dockerfile` 里模块是一个个列名 COPY 的，2.7.0 新增的 `catalog_index.py`
+  漏在列表外，容器启动直接 `ModuleNotFoundError: No module named 'catalog_index'`。
+  改成 `COPY *.py /app/` 通配拷贝，以后再加模块不会再漏。
+- 纯打包问题，运行逻辑与 2.7.0 完全一致。
+
 ## 2.7.0
 
 筛选与封面两个老问题的根治。

@@ -28,7 +28,9 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir ${PIP_INDEX:+-i $PIP_INDEX} -r /app/requirements.txt
 
-COPY app.py settings.py hls.py library.py tasks.py aes.py logs.py progress.py batch.py auto.py catalog_cache.py enrich.py /app/
+# 顶层模块统一拷入：用通配符而不是逐个列名，避免新增模块忘了加进 COPY 列表
+# 导致容器启动即报 ModuleNotFoundError（2.7.0 就漏了 catalog_index.py）
+COPY *.py /app/
 # 两处都放源码：/app/sources 会被 ./sources 挂载覆盖，所以再存一份内置副本，
 # 宿主机挂了个空目录时 app.py 会回退到这里，不会报"找不到源码模块"。
 COPY sources /app/sources
